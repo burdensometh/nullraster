@@ -1,0 +1,40 @@
+mod audit;
+mod core;
+mod index;
+mod repair;
+mod seek;
+mod stream;
+mod writer;
+
+pub use audit::{audit_seek, audit_stream, AuditScope, AuditSummary, GroupOutcome, GroupReceipt};
+pub use index::{Entry, Index};
+pub use repair::reindex;
+pub use seek::{IndexMode, SeekReader};
+pub use stream::StreamReader;
+pub use writer::ArchiveWriter;
+
+use crate::rows::{Origin, Query};
+use crate::meter::Limits;
+use crate::wire::FrameHeader;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Damage {
+    #[default]
+    Stop,
+    Report,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub limits: Limits,
+    pub query: Query,
+    pub damage: Damage,
+}
+
+fn frame_origin(header: FrameHeader) -> Origin {
+    Origin {
+        offset: header.offset,
+        end: header.end,
+        checksum: header.checksum,
+    }
+}
