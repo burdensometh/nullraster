@@ -2,12 +2,16 @@ use std::collections::BTreeMap;
 
 use crate::meter::{Allocation, Limits};
 use crate::wire::{Code, Fault, Result};
-use super::{RowSpan, Schema};
+use super::{Filter, RowSpan, Schema};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
     pub range: Option<RowSpan>,
     pub columns: Option<Vec<u16>>,
+    /// Optional row filter. Conditions may reference columns outside
+    /// `columns`; those columns are decoded for evaluation but never appear
+    /// in the exported projection unless they are also listed in `columns`.
+    pub filter: Option<Filter>,
 }
 
 impl Query {
@@ -28,6 +32,38 @@ impl Query {
         };
         Projection::new(ids, schema, limits)
     }
+
+    /// Compile the projection actually decoded from an archive. The output
+    /// projection is the requested column order (the exchange manifest); the
+    /// wide projection additionally carries every filter-only column so the
+    /// reader can evaluate predicates without exporting those columns.
+    pub fn decode_plan(&self, schema: &Schema, limits: &Limits) -> Result<DecodePlan> {
+        let output = self.compile(schema, limits)?;
+        let filter = self.filter.as_ref().filter(|filter| !filter.is_empty());
+        let Some(filter) = filter else {
+            return Ok(DecodePlan { output: output.clone(), wide: output, filter: None });
+        };
+        filter.validate(schema, limits)?;
+        let mut extra = Vec::new();
+        for condition in &filter.conditions {
+            if output.slots(condition.column).is_empty() && !extra.contains(&condition.column) {
+                extra.push(condition.column);
+            }
+        }
+        let mut ids = output.ids().to_vec();
+        ids.extend(extra.iter().copied());
+        let wide = Projection::new(ids, schema, limits)?;
+        Ok(DecodePlan { output, wide, filter: Some(filter.clone()) })
+    }
+}
+
+/// The two-level projection used while reading: `output` is what the exchange
+/// manifest advertises; `wide` is what each group decoder materializes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodePlan {
+    pub output: Projection,
+    pub wide: Projection,
+    pub filter: Option<Filter>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

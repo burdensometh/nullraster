@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
 use crate::meter::{Allocation, Budget, Footprint, Limits, WorkKind};
-use crate::rows::{Batch, Event, Gap, RowSpan, Schema};
+use crate::rows::{parse_descriptor, Batch, Cell, Event, Filter, FilteredBatch, Gap, RowSpan, Schema};
 use crate::wire::{Code, Fault, Result, Version};
 
 use super::audit::{DeliveryAudit, Summary};
@@ -21,6 +21,10 @@ pub struct Manifest {
     pub version: Version,
     pub requested: Option<RowSpan>,
     pub columns: Vec<ProjectedColumn>,
+    /// Filter applied during export. Filter columns need not be among
+    /// `columns`; when absent the exchange contains only delivered `D` and
+    /// damaged `G` records.
+    pub filter: Option<Filter>,
 }
 
 impl Manifest {
@@ -28,6 +32,7 @@ impl Manifest {
         schema: &Schema,
         ids: &[u16],
         requested: Option<RowSpan>,
+        filter: Option<Filter>,
         limits: &Limits,
     ) -> Result<Self> {
         let mut columns = Vec::new();
@@ -37,7 +42,7 @@ impl Manifest {
                 .ok_or_else(|| Fault::new(Code::Column, 0, "projection contains unknown column"))?;
             columns.push(ProjectedColumn { id, name: column.name.clone() });
         }
-        let manifest = Self { version: schema.version, requested, columns };
+        let manifest = Self { version: schema.version, requested, columns, filter };
         manifest.validate(limits)?;
         Ok(manifest)
     }
@@ -59,6 +64,17 @@ impl Manifest {
                 return Err(Fault::new(Code::Export, 0, "projection assigns conflicting IDs or names"));
             }
         }
+        if let Some(filter) = &self.filter {
+            if filter.conditions.is_empty() {
+                return Err(Fault::new(Code::Export, 0, "filter descriptor has no conditions"));
+            }
+            limits.check(Allocation::Columns, filter.conditions.len(), 0)?;
+            for condition in &filter.conditions {
+                if condition.column == 0 {
+                    return Err(Fault::new(Code::Export, 0, "filter column ID must be positive"));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -75,6 +91,9 @@ impl Manifest {
         emit(writer, &format!("C\t{}", self.columns.len()), offset, limits)?;
         for column in &self.columns {
             emit(writer, &format!("P\t{}\t{}", column.id, column.name), offset, limits)?;
+        }
+        if let Some(filter) = &self.filter {
+            emit(writer, &format!("F\t{}", filter.descriptor()), offset, limits)?;
         }
         Ok(())
     }
@@ -113,7 +132,23 @@ impl Manifest {
             field.end()?;
             columns.push(ProjectedColumn { id, name: name.to_owned() });
         }
-        let manifest = Self { version, requested, columns };
+        // The optional filter descriptor is a single `F  combine  spec` line.
+        // Probe one record; if it starts the event stream instead, requeue it.
+        let mut probe = take_record(reader)?;
+        let (kind, kind_offset) = probe.raw()?;
+        let filter = if kind == "F" {
+            let combine_text = probe.raw()?.0;
+            let (spec, spec_offset) = probe.raw()?;
+            probe.end()?;
+            Some(parse_descriptor(combine_text, spec, kind_offset.max(spec_offset))?)
+        } else {
+            let start = probe.start_offset();
+            let line = probe.line().to_owned();
+            drop(probe);
+            reader.push_back(start, line);
+            None
+        };
+        let manifest = Self { version, requested, columns, filter };
         manifest.validate(limits)?;
         Ok(manifest)
     }
@@ -133,6 +168,10 @@ impl<W: Write> ExchangeWriter<W> {
         let audit = DeliveryAudit::new(manifest, limits.clone())?;
         audit.manifest().write(&mut writer, &mut position, &limits)?;
         Ok(Self { writer, audit, position, limits, failed: false })
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        self.audit.manifest()
     }
 
     pub fn write_event(&mut self, event: &Event) -> Result<()> {
@@ -167,6 +206,35 @@ impl<W: Write> ExchangeWriter<W> {
                 }
                 Ok(())
             }
+            Event::Filtered(batch) => {
+                if self.audit.manifest().ids().ne(batch.columns().iter().copied()) {
+                    return Err(Fault::new(
+                        Code::Export,
+                        self.position,
+                        "filtered batch projection differs from manifest",
+                    ));
+                }
+                self.audit.begin_rows(batch.span(), batch.origin(), self.position)?;
+                self.emit(&header("B", batch.span(), batch.origin()))?;
+                for (number, row) in batch.rows() {
+                    match row {
+                        Some(cells) => {
+                            self.audit.row(number, cells, self.position)?;
+                            let mut line = format!("D\t{number}");
+                            for &cell in cells {
+                                write!(&mut line, "\t{}", format_cell(cell)).expect("string writes are infallible");
+                                self.limits.check(Allocation::TextLine, line.len().saturating_add(1), self.position)?;
+                            }
+                            self.emit(&line)?;
+                        }
+                        None => {
+                            self.audit.excluded_row(number, self.position)?;
+                            self.emit(&format!("X\t{number}"))?;
+                        }
+                    }
+                }
+                Ok(())
+            }
             Event::Gap(gap) => {
                 self.audit.gap(gap.span, gap.origin, &gap.fault, self.position)?;
                 let mut line = header("G", gap.span, gap.origin);
@@ -190,10 +258,19 @@ impl<W: Write> ExchangeWriter<W> {
     pub fn finish(mut self) -> Result<(W, Summary)> {
         self.ensure_active()?;
         let summary = self.audit.summary(self.position)?.clone();
-        self.emit(&format!(
-            "E\t{}\t{}\t{}\t{}",
-            summary.events, summary.rows, summary.lost, summary.digest,
-        ))?;
+        // Filtered exchanges carry the excluded count in an extended footer;
+        // unfiltered exchanges keep the original four-value footer exactly.
+        if self.audit.manifest().filter.is_some() {
+            self.emit(&format!(
+                "E\t{}\t{}\t{}\t{}\t{}",
+                summary.events, summary.rows, summary.lost, summary.excluded, summary.digest,
+            ))?;
+        } else {
+            self.emit(&format!(
+                "E\t{}\t{}\t{}\t{}",
+                summary.events, summary.rows, summary.lost, summary.digest,
+            ))?;
+        }
         self.writer.flush().map_err(|error| Fault::io(error, self.position))?;
         Ok((self.writer, summary))
     }
@@ -246,16 +323,17 @@ impl<R: BufRead> ExchangeReader<R> {
                 self.audit.begin_rows(span, origin, offset)?;
                 let ids: Vec<_> = self.audit.manifest().ids().collect();
                 let width = ids.len();
-                let mut cells = Vec::new();
+                let filtered = self.audit.manifest().filter.is_some();
                 let required = self.limits.cell_count(span.count() as usize, width, offset)?;
                 let footprint = Footprint::text(required, self.limits.text_line_bytes, offset)?;
                 footprint.validate(self.limits.working_bytes, offset)?;
                 self.budget.charge(WorkKind::Text, span.count().saturating_add(required as u64), offset)?;
-                self.limits.reserve(Allocation::RowCells, &mut cells, required, offset)?;
+                self.limits.check(Allocation::RowCells, required, offset)?;
+                let mut dispositions: Vec<Option<Vec<Cell>>> = Vec::new();
                 for expected in span.start()..span.end() {
                     let mut row = take_record(&mut self.reader)?;
                     let row_offset = row.position();
-                    row.expect("D")?;
+                    let (kind, _) = row.raw()?;
                     let number = row.number()?;
                     if number != expected {
                         return Err(Fault::new(
@@ -264,14 +342,48 @@ impl<R: BufRead> ExchangeReader<R> {
                             "exchange row is out of sequence",
                         ));
                     }
-                    let start = cells.len();
-                    for _ in 0..width {
-                        cells.push(read_cell(&mut row)?);
+                    match kind {
+                        "D" => {
+                            let mut row_cells = Vec::new();
+                            for _ in 0..width {
+                                row_cells.push(read_cell(&mut row)?);
+                            }
+                            row.end()?;
+                            self.audit.row(number, &row_cells, row_offset)?;
+                            dispositions.push(Some(row_cells));
+                        }
+                        "X" => {
+                            row.end()?;
+                            self.audit.excluded_row(number, row_offset)?;
+                            dispositions.push(None);
+                        }
+                        _ => {
+                            return Err(Fault::new(
+                                Code::Export,
+                                row_offset,
+                                format!("expected D or X row inside batch, found {kind:?}"),
+                            ));
+                        }
                     }
-                    row.end()?;
-                    self.audit.row(number, &cells[start..], row_offset)?;
                 }
-                Ok(Some(Event::Data(Batch::new(span, origin, ids, cells)?)))
+                if filtered {
+                    Ok(Some(Event::Filtered(FilteredBatch::new(span, origin, ids, dispositions)?)))
+                } else {
+                    let mut cells = Vec::with_capacity(required);
+                    for disposition in dispositions {
+                        match disposition {
+                            Some(row_cells) => cells.extend(row_cells),
+                            None => {
+                                return Err(Fault::new(
+                                    Code::Export,
+                                    offset,
+                                    "excluded row appears without a filter descriptor",
+                                ))
+                            }
+                        }
+                    }
+                    Ok(Some(Event::Data(Batch::new(span, origin, ids, cells)?)))
+                }
             }
             "G" => {
                 let span = read_span(&mut record)?;
@@ -289,10 +401,20 @@ impl<R: BufRead> ExchangeReader<R> {
                 let events: u64 = record.number()?;
                 let rows: u64 = record.number()?;
                 let lost: u64 = record.number()?;
-                let digest: u64 = record.number()?;
+                // New footers are `E events rows lost excluded digest`; the
+                // original four-value form `E events rows lost digest` is
+                // accepted for exchanges written before row exclusion.
+                let fourth: u64 = record.number()?;
+                let (excluded, digest) = if record.at_end() {
+                    (0u64, fourth)
+                } else {
+                    (fourth, record.number()?)
+                };
                 record.end()?;
                 let expected = self.audit.summary(offset)?;
-                if (events, rows, lost, digest) != (expected.events, expected.rows, expected.lost, expected.digest) {
+                if (events, rows, lost, excluded, digest)
+                    != (expected.events, expected.rows, expected.lost, expected.excluded, expected.digest)
+                {
                     return Err(Fault::new(
                         Code::Export,
                         offset,

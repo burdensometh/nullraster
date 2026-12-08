@@ -60,6 +60,11 @@ impl Audit {
                 self.accepted_rows += rows.count();
                 GroupOutcome::Verified
             }
+            Event::Filtered(batch) => {
+                self.accepted_groups += 1;
+                self.accepted_rows += batch.delivered_count();
+                GroupOutcome::Verified
+            }
             Event::Gap(gap) => {
                 self.damaged_groups += 1;
                 self.damaged_rows += rows.count();
@@ -102,6 +107,7 @@ impl AuditScope {
             query: crate::rows::Query {
                 range: self.range,
                 columns: Some(Vec::new()),
+                filter: None,
             },
             damage: Damage::Report,
         }

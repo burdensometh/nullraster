@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use nullraster::archive::{Damage, IndexMode, Options};
 use nullraster::meter::Limits;
-use nullraster::rows::RowSpan;
+use nullraster::rows::{Combine, Condition, ConditionKind, Filter, RowSpan};
 
 use super::{CommandError, Result};
 
@@ -85,6 +85,11 @@ impl Kind {
             | "--max-line" | "--max-work" | "--max-working" => true,
             "--no-index" | "--exchange" | "--sparse" => self == Self::Pack,
             "--stream" | "--seek" | "--chunk" | "--columns" | "--damage" => self == Self::Export,
+            "--filter" | "--where" | "--condition" | "--predicate" | "--filter-mode" | "--combine"
+            | "--gt" | "--greater" | "--null" | "--is-null" | "--absent" | "--missing"
+            | "--and" | "--or" => {
+                self == Self::Export
+            }
             "--range" | "--index" => matches!(self, Self::Inspect | Self::Export | Self::Audit),
             "--evidence" => matches!(self, Self::Export | Self::Repair),
             _ => false,
@@ -102,6 +107,8 @@ struct Flags {
     sparse: bool,
     evidence: bool,
     chunk: usize,
+    filter_conditions: Vec<Condition>,
+    filter_combine: Combine,
 }
 
 impl Default for Flags {
@@ -116,13 +123,26 @@ impl Default for Flags {
             sparse: false,
             evidence: false,
             chunk: 32 * 1024,
+            filter_conditions: Vec::new(),
+            filter_combine: Combine::Intersection,
         }
     }
 }
 
+/// Filter flags that may be supplied more than once; each occurrence adds
+/// conditions to the same filter.
+fn repeatable_filter_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--filter" | "--where" | "--condition" | "--predicate"
+            | "--gt" | "--greater" | "--null" | "--is-null" | "--absent" | "--missing"
+    )
+}
+
 impl Flags {
     fn apply(&mut self, flag: &str, arguments: &mut impl Iterator<Item = OsString>) -> Result<()> {
-        if !self.seen.insert(flag.to_owned()) {
+        let repeatable = repeatable_filter_flag(flag);
+        if !self.seen.insert(flag.to_owned()) && !repeatable {
             return Err(problem(format!("duplicate argument {flag}")));
         }
         match flag {
@@ -147,6 +167,44 @@ impl Flags {
             "--columns" => {
                 let value = read_flag(arguments, flag)?;
                 self.options.query.columns = Some(read_columns(&value, self.options.limits.columns)?);
+            }
+            "--filter" | "--where" | "--condition" | "--predicate" => {
+                let value = read_flag(arguments, flag)?;
+                let conditions = Filter::parse_spec(&value)
+                    .map_err(|fault| problem(format!("invalid {flag} value {value:?}: {fault}")))?;
+                self.filter_conditions.extend(conditions);
+            }
+            "--filter-mode" | "--combine" => {
+                let value = read_flag(arguments, flag)?;
+                self.filter_combine = Combine::parse(&value)
+                    .map_err(|fault| problem(format!("invalid {flag} value {value:?}: {fault}")))?;
+            }
+            "--and" => self.filter_combine = Combine::Intersection,
+            "--or" => self.filter_combine = Combine::Union,
+            "--gt" | "--greater" => {
+                let value = read_flag(arguments, flag)?;
+                let conditions = Filter::parse_spec(&value)
+                    .map_err(|fault| problem(format!("invalid {flag} value {value:?}: {fault}")))?;
+                if conditions.len() != 1 || conditions[0].kind != ConditionKind::GreaterThan {
+                    return Err(problem(format!("{flag} expects one numeric greater-than condition such as 7>100000")));
+                }
+                self.filter_conditions.extend(conditions);
+            }
+            "--null" | "--is-null" => {
+                let value = read_flag(arguments, flag)?;
+                let id = number::<u16>(&value, flag)?;
+                if id == 0 {
+                    return Err(problem("filter column IDs start at 1"));
+                }
+                self.filter_conditions.push(Condition::explicit_null(id));
+            }
+            "--absent" | "--missing" => {
+                let value = read_flag(arguments, flag)?;
+                let id = number::<u16>(&value, flag)?;
+                if id == 0 {
+                    return Err(problem("filter column IDs start at 1"));
+                }
+                self.filter_conditions.push(Condition::absent(id));
             }
             "--index" => {
                 self.mode = match read_flag(arguments, flag)?.as_str() {
@@ -188,7 +246,7 @@ impl Flags {
         Ok(())
     }
 
-    fn into_command(self, kind: Kind, mut paths: Vec<PathBuf>) -> Result<Command> {
+    fn into_command(mut self, kind: Kind, mut paths: Vec<PathBuf>) -> Result<Command> {
         if paths.len() != kind.positionals() {
             return Err(problem(format!("expected {} path arguments", kind.positionals())));
         }
@@ -217,6 +275,15 @@ impl Flags {
                 }
                 if self.options.query.columns.as_ref().is_some_and(|ids| ids.len() > limits.columns) {
                     return Err(problem("column list exceeds configured projection width"));
+                }
+                if self.filter_conditions.len() > limits.columns {
+                    return Err(problem("filter condition count exceeds configured column budget"));
+                }
+                if !self.filter_conditions.is_empty() {
+                    self.options.query.filter = Some(Filter {
+                        conditions: std::mem::take(&mut self.filter_conditions),
+                        combine: self.filter_combine,
+                    });
                 }
                 Ok(Command::Export {
                     input,

@@ -1,5 +1,5 @@
 use crate::meter::{Budget, Counter, Coverage, Evidence, Metrics, WorkKind};
-use crate::rows::{decode_group, Event, Gap, GroupStamp, Projection, Schema};
+use crate::rows::{decode_group, DecodePlan, Event, Gap, GroupStamp, Schema};
 use crate::wire::{Code, Fault, Frame, FrameKind, Result, FRAME_HEADER};
 
 use super::{frame_origin, Damage, Options};
@@ -8,7 +8,7 @@ pub(crate) struct ReaderCore {
     pub options: Options,
     pub evidence: Evidence,
     pub schema: Option<Schema>,
-    access: Option<Projection>,
+    access: Option<DecodePlan>,
     budget: Budget,
 }
 
@@ -46,7 +46,7 @@ impl ReaderCore {
         self.charge_checksum(frame)?;
         frame.verify()?;
         let schema = Schema::decode(&frame.payload, frame.header.payload_offset, &self.options.limits)?;
-        self.access = Some(self.options.query.compile(&schema, &self.options.limits)?);
+        self.access = Some(self.options.query.decode_plan(&schema, &self.options.limits)?);
         self.schema = Some(schema);
         Ok(())
     }
@@ -73,13 +73,13 @@ impl ReaderCore {
         };
         let schema = self.schema.as_ref()
             .ok_or_else(|| Fault::new(Code::State, frame.header.offset, "missing schema"))?;
-        let projection = self.access.as_ref()
+        let plan = self.access.as_ref()
             .ok_or_else(|| Fault::new(Code::State, frame.header.offset, "missing projection"))?;
         let result = decode_group(
             frame,
             stamp,
             schema,
-            projection,
+            &plan.wide,
             window,
             &self.options.limits,
             &mut self.budget,

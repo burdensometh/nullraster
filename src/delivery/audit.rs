@@ -1,5 +1,5 @@
 use crate::meter::Limits;
-use crate::rows::{Cell, Origin, RowSpan};
+use crate::rows::{Cell, Combine, Filter, Origin, RowSpan};
 use crate::wire::{Code, Fault, Result};
 
 use super::exchange::Manifest;
@@ -32,6 +32,9 @@ pub struct Summary {
     pub events: u64,
     pub rows: u64,
     pub lost: u64,
+    /// Rows inside valid batches that failed the export filter and were
+    /// emitted as `X` records.
+    pub excluded: u64,
     pub digest: u64,
     pub columns: Vec<ColumnAudit>,
 }
@@ -59,6 +62,7 @@ impl DeliveryAudit {
                 events: 0,
                 rows: 0,
                 lost: 0,
+                excluded: 0,
                 digest: 0xcbf2_9ce4_8422_2325,
                 columns: vec![ColumnAudit::default(); manifest.columns.len()],
             },
@@ -91,6 +95,26 @@ impl DeliveryAudit {
                 digest = fnv(digest, byte);
             }
             self.summary.digest = digest;
+        }
+        // Without a filter the digest stays exactly the baseline manifest
+        // hash; the filter descriptor is appended only when one is present.
+        let filter = self.manifest.filter.clone();
+        if let Some(filter) = &filter {
+            self.byte(1);
+            self.hash_filter(filter);
+        }
+    }
+
+    fn hash_filter(&mut self, filter: &Filter) {
+        self.byte(match filter.combine {
+            Combine::Intersection => 0,
+            Combine::Union => 1,
+        });
+        self.number(filter.conditions.len() as u64);
+        for condition in &filter.conditions {
+            self.byte(condition.kind.tag());
+            self.number(u64::from(condition.column));
+            self.number(condition.threshold as u64);
         }
     }
 
@@ -173,6 +197,23 @@ impl DeliveryAudit {
             }
         }
         self.summary.rows += 1;
+        let cursor = pending.cursor + 1;
+        self.pending = (cursor < pending.end).then_some(Pending { cursor, end: pending.end });
+        Ok(())
+    }
+
+    /// Account for a row that was present in a valid batch but excluded by
+    /// the export filter. The row position is covered by the batch extent and
+    /// is hashed into the digest as an `X` record.
+    pub fn excluded_row(&mut self, number: u64, at: u64) -> Result<()> {
+        let pending = self.pending
+            .ok_or_else(|| Fault::new(Code::Export, at, "excluded row appears outside a batch"))?;
+        if pending.cursor != number {
+            return Err(Fault::new(Code::Interval, at, "excluded row number does not follow batch interval"));
+        }
+        self.byte(b'X');
+        self.number(number);
+        self.summary.excluded += 1;
         let cursor = pending.cursor + 1;
         self.pending = (cursor < pending.end).then_some(Pending { cursor, end: pending.end });
         Ok(())

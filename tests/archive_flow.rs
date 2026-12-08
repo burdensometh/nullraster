@@ -70,7 +70,11 @@ fn bounded_range_validates_only_relevant_payloads_with_duplicate_projection() {
     let first = first_group(&bytes);
     bytes[first + FRAME_HEADER + GROUP_PREFIX + 16] ^= 1;
     let options = Options {
-        query: Query { range: Some(RowSpan::new(21, 22).unwrap()), columns: Some(vec![7, 2, 7]) },
+        query: Query {
+            range: Some(RowSpan::new(21, 22).unwrap()),
+            columns: Some(vec![7, 2, 7]),
+            filter: None,
+        },
         limits: Limits { cells: 3, ..Limits::default() },
         ..Options::default()
     };

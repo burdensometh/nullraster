@@ -48,4 +48,53 @@ test ! -e "$tmp/over-limit.tsv"
 grep '9223372036854775807' "$tmp/legacy-audit.tsv" >/dev/null
 grep -- '-9223372036854775808' "$tmp/legacy-audit.tsv" >/dev/null
 
-echo "NullRaster archive, range, recovery, limits, and legacy checks passed"
+# Filtered inspection export: only result columns are projected while filter
+# conditions may name unexported measurement columns.
+"$tool" pack samples/telemetry.tsv "$tmp/filter.nr"
+"$tool" export --seek --index required --columns 7 \
+    --filter '7>100000,2~' --filter-mode or \
+    "$tmp/filter.nr" "$tmp/filter-or.tsv"
+awk -F '\t' '$1 == "D" {print}' "$tmp/filter-or.tsv" >"$tmp/filter-d.tsv"
+printf 'D\t10\t100000\nD\t12\t100002\nD\t21\t-5\n' >"$tmp/filter-d-expected.tsv"
+cmp "$tmp/filter-d.tsv" "$tmp/filter-d-expected.tsv"
+awk -F '\t' '$1 == "X" {print $2}' "$tmp/filter-or.tsv" >"$tmp/filter-x.tsv"
+printf '11\n20\n22\n' >"$tmp/filter-x-expected.tsv"
+cmp "$tmp/filter-x.tsv" "$tmp/filter-x-expected.tsv"
+awk -F '\t' '$1 == "F" && $2 == "or" && $3 == "7>100000,2~" {found=1} END {exit !found}' "$tmp/filter-or.tsv"
+"$tool" verify "$tmp/filter-or.tsv" >"$tmp/filter-verify.tsv"
+awk -F '\t' '$1 == "rows" && $2 == 3 {found=1} END {exit !found}' "$tmp/filter-verify.tsv"
+awk -F '\t' '$1 == "excluded" && $2 == 3 {found=1} END {exit !found}' "$tmp/filter-verify.tsv"
+
+# Intersection (default AND), one-byte streaming, strict greater-than.
+"$tool" export --stream --chunk 1 --columns 7 --filter '7>0,2~' \
+    "$tmp/filter.nr" "$tmp/filter-and.tsv"
+awk -F '\t' '$1 == "D" {print}' "$tmp/filter-and.tsv" >"$tmp/filter-and-d.tsv"
+printf 'D\t10\t100000\n' >"$tmp/filter-and-expected.tsv"
+cmp "$tmp/filter-and-d.tsv" "$tmp/filter-and-expected.tsv"
+awk -F '\t' '$1 == "X" {c++} END {exit c != 5}' "$tmp/filter-and.tsv"
+"$tool" verify "$tmp/filter-and.tsv" >/dev/null
+
+# Explicit-null and absent predicates on columns that stay unexported.
+"$tool" export --columns 7 --filter '2~' "$tmp/filter.nr" "$tmp/filter-null.tsv"
+awk -F '\t' '$1 == "D" {print $2}' "$tmp/filter-null.tsv" | tr '\n' ' ' | grep -q '10 21'
+"$tool" export --columns 7 --filter '19-' "$tmp/filter.nr" "$tmp/filter-absent.tsv"
+awk -F '\t' '$1 == "D" {c++} END {exit c != 6}' "$tmp/filter-absent.tsv"
+
+# Repeated filter flags accumulate; shorthand flags and aliases work.
+"$tool" export --columns 7 --filter '7>100000' --filter '7~' --filter-mode or \
+    "$tmp/filter.nr" "$tmp/filter-repeat.tsv"
+awk -F '\t' '$1 == "D" {print $2}' "$tmp/filter-repeat.tsv" | tr '\n' ' ' | grep -q '11 12 22'
+"$tool" export --columns 2 --gt '7:100000' "$tmp/filter.nr" "$tmp/filter-gt.tsv"
+awk -F '\t' '$1 == "D" {print}' "$tmp/filter-gt.tsv" >"$tmp/filter-gt-d.tsv"
+printf 'D\t12\t0\n' >"$tmp/filter-gt-expected.tsv"
+cmp "$tmp/filter-gt-d.tsv" "$tmp/filter-gt-expected.tsv"
+
+# Unknown filter columns are operation errors and publish no output file.
+if "$tool" export --filter '99>1' "$tmp/filter.nr" "$tmp/should-not-exist.tsv" 2>"$tmp/filter-bad.log"; then
+    echo "unknown filter column was accepted" >&2
+    exit 1
+fi
+grep '^column@0' "$tmp/filter-bad.log" >/dev/null
+test ! -e "$tmp/should-not-exist.tsv"
+
+echo "NullRaster archive, range, recovery, limits, filter, and legacy checks passed"

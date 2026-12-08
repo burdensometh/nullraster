@@ -21,11 +21,21 @@ const HELP: &str = r#"NullRaster archive and exchange interface
 pack [--no-index] [--exchange | --sparse] INPUT OUTPUT
 export [--stream | --seek] [--index required|recover|rebuild] [--chunk N]
        [--range START:END] [--columns ID,ID,...] [--damage report|stop]
+       [--filter COND[,COND...]] [--filter-mode and|or]
+       [--gt ID>VALUE] [--null ID] [--absent ID]
        [--evidence] INPUT OUTPUT
 inspect [--index required|recover|rebuild] [--range START:END] INPUT
 audit-archive [--index required|recover|rebuild] [--range START:END] INPUT
 verify INPUT
 repair-index [--evidence] INPUT OUTPUT
+
+Filter conditions use column IDs and may name columns absent from --columns;
+those columns are evaluated but only appear in output when requested.
+Condition forms: ID>INTEGER (strict numeric), ID~ (explicit null),
+ID- (absent/not supplied). Multiple conditions combine with and
+(intersection, default) or or (union). Export records are D (delivered),
+X (excluded by the filter) and G (damaged/unjudgeable group); the E footer
+counts rows, lost gap rows and excluded rows.
 
 INPUT and OUTPUT may be - for supported streaming paths.
 Output paths are created as new files.

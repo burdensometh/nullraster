@@ -8,6 +8,7 @@ pub(super) struct Lines<R> {
     offset: u64,
     buffer: Vec<u8>,
     max_bytes: usize,
+    pushed_start: Option<u64>,
 }
 
 pub(super) struct Line<'a> {
@@ -22,6 +23,7 @@ impl<R: BufRead> Lines<R> {
             offset: 0,
             buffer: Vec::new(),
             max_bytes: limits.text_line_bytes,
+            pushed_start: None,
         }
     }
 
@@ -29,7 +31,23 @@ impl<R: BufRead> Lines<R> {
         self.offset
     }
 
+    /// Return a consumed record line for re-reading as the next record. Used
+    /// when the manifest parser probes the first post-header record and finds
+    /// it belongs to the event stream. The line's byte offset was already
+    /// accounted when it was first read, so the replay does not advance
+    /// [`Lines::offset`].
+    pub fn push_back(&mut self, start: u64, line: String) {
+        self.buffer = line.into_bytes();
+        self.pushed_start = Some(start);
+    }
+
     pub fn next_line(&mut self) -> Result<Option<Line<'_>>> {
+        if let Some(start) = self.pushed_start.take() {
+            let text = std::str::from_utf8(&self.buffer).map_err(|error| {
+                Fault::new(Code::Export, start + error.valid_up_to() as u64, "invalid UTF-8 record")
+            })?;
+            return Ok(Some(Line { text, offset: start }));
+        }
         self.buffer.clear();
         let start = self.offset;
         loop {
@@ -69,13 +87,30 @@ impl<R: BufRead> Lines<R> {
 }
 
 pub(super) struct Record<'a> {
+    text: &'a str,
     fields: std::str::Split<'a, char>,
     position: u64,
+    start: u64,
 }
 
 impl<'a> Record<'a> {
     pub fn new(line: Line<'a>) -> Self {
-        Self { fields: line.text.split('\t'), position: line.offset }
+        Self {
+            text: line.text,
+            fields: line.text.split('\t'),
+            position: line.offset,
+            start: line.offset,
+        }
+    }
+
+    /// The complete record line (without its newline).
+    pub fn line(&self) -> &'a str {
+        self.text
+    }
+
+    /// Byte offset where the record line started.
+    pub fn start_offset(&self) -> u64 {
+        self.start
     }
 
     pub fn position(&self) -> u64 {

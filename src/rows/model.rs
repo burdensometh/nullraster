@@ -149,10 +149,86 @@ pub struct Gap {
     pub fault: Fault,
 }
 
+/// A decoded batch whose rows have been classified by an export filter.
+///
+/// `rows` has exactly one entry per row in [`FilteredBatch::span`], in row
+/// order. `Some(cells)` is a delivered row carrying the requested projection
+/// cells in manifest order; `None` is a row excluded by the filter conditions.
+/// Rows that could not be judged because their group was damaged are reported
+/// separately as [`Event::Gap`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilteredBatch {
+    span: RowSpan,
+    origin: Origin,
+    columns: Vec<u16>,
+    rows: Vec<Option<Vec<Cell>>>,
+}
+
+impl FilteredBatch {
+    pub fn new(
+        span: RowSpan,
+        origin: Origin,
+        columns: Vec<u16>,
+        rows: Vec<Option<Vec<Cell>>>,
+    ) -> Result<Self> {
+        let count = usize::try_from(span.count())
+            .map_err(|_| Fault::new(Code::Limit, origin.offset, "filtered batch row count cannot be represented"))?;
+        if rows.len() != count {
+            return Err(Fault::new(
+                Code::Interval,
+                origin.offset,
+                "filtered batch dimensions do not match rows",
+            ));
+        }
+        for row in rows.iter().flatten() {
+            if row.len() != columns.len() {
+                return Err(Fault::new(
+                    Code::Interval,
+                    origin.offset,
+                    "filtered batch cell width disagrees with projection",
+                ));
+            }
+        }
+        Ok(Self { span, origin, columns, rows })
+    }
+
+    pub fn span(&self) -> RowSpan {
+        self.span
+    }
+
+    pub fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    pub fn columns(&self) -> &[u16] {
+        &self.columns
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = (u64, Option<&[Cell]>)> {
+        let start = self.span.start();
+        self.rows.iter().enumerate().map(move |(index, row)| {
+            (start + index as u64, row.as_deref())
+        })
+    }
+
+    pub fn entries(&self) -> &[Option<Vec<Cell>>] {
+        &self.rows
+    }
+
+    pub fn delivered_count(&self) -> u64 {
+        self.rows.iter().filter(|row| row.is_some()).count() as u64
+    }
+
+    pub fn excluded_count(&self) -> u64 {
+        self.rows.iter().filter(|row| row.is_none()).count() as u64
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Data(Batch),
     Gap(Gap),
+    Filtered(FilteredBatch),
 }
 
 impl Event {
@@ -160,6 +236,7 @@ impl Event {
         match self {
             Self::Data(batch) => batch.span,
             Self::Gap(gap) => gap.span,
+            Self::Filtered(batch) => batch.span,
         }
     }
 
@@ -167,6 +244,7 @@ impl Event {
         match self {
             Self::Data(batch) => batch.origin,
             Self::Gap(gap) => gap.origin,
+            Self::Filtered(batch) => batch.origin,
         }
     }
 }

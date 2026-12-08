@@ -11,6 +11,7 @@ pub fn write_summary(output: &mut impl Write, report: &Summary) -> Result<()> {
     line(output, format_args!("events\t{}", report.events))?;
     line(output, format_args!("rows\t{}", report.rows))?;
     line(output, format_args!("lost\t{}", report.lost))?;
+    line(output, format_args!("excluded\t{}", report.excluded))?;
     line(output, format_args!("digest\t{}", report.digest))?;
     line(output, format_args!("slot\tabsent\tnull\tvalues\tmin\tmax"))?;
     for (index, column) in report.columns.iter().enumerate() {

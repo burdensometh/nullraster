@@ -15,6 +15,7 @@ pub fn reindex<R: Read + Seek, W: Write>(source: R, mut target: W, limits: Limit
         query: Query {
             range: None,
             columns: Some(Vec::new()),
+            filter: None,
         },
         damage: Damage::Stop,
     };

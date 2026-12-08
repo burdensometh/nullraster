@@ -2,7 +2,7 @@ use std::io::{BufRead, Read, Seek, Write};
 
 use crate::archive::{ArchiveWriter, IndexMode, Options, SeekReader, StreamReader};
 use crate::meter::{Evidence, Limits};
-use crate::rows::{Column, Event, Query, Schema};
+use crate::rows::{position_map, Batch, Column, Event, Filter, FilteredBatch, Query, Schema};
 use crate::wire::{Code, Fault, Result};
 
 use super::{ExchangeReader, ExchangeWriter, Manifest, Summary, TableReader};
@@ -21,10 +21,13 @@ pub fn export_seek(
 ) -> Result<Transfer> {
     let access = options.query.clone();
     let limits = options.limits.clone();
+    let filter = access.filter.clone();
     let mut reader = SeekReader::open(input, options, mode)?;
     let manifest = manifest(reader.schema(), &access, &limits)?;
+    let output_ids: Vec<u16> = manifest.ids().collect();
     let mut exchange = ExchangeWriter::new(output, manifest, limits)?;
     while let Some(event) = reader.next_event()? {
+        let event = apply_filter(event, filter.as_ref(), &output_ids)?;
         exchange.write_event(&event)?;
     }
     let (_, summary) = exchange.finish()?;
@@ -45,6 +48,7 @@ pub fn export_stream(
     }
     let access = options.query.clone();
     let limits = options.limits.clone();
+    let filter = access.filter.clone();
     let mut reader = StreamReader::new(options);
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(chunk_bytes)
@@ -60,7 +64,10 @@ pub fn export_stream(
             Err(error) => return Err(Fault::io(error, reader.position())),
         };
         reader.push_records(&buffer[..count], |schema, event| {
-            open_exchange(&mut output, &mut exchange, schema, &access, &limits)?.write_event(&event)
+            let writer = open_exchange(&mut output, &mut exchange, schema, &access, &limits)?;
+            let output_ids: Vec<u16> = writer.manifest().ids().collect();
+            let event = apply_filter(event, filter.as_ref(), &output_ids)?;
+            writer.write_event(&event)
         })?;
     }
     reader.finish()?;
@@ -73,6 +80,59 @@ pub fn export_stream(
         exchange: summary,
         source: reader.evidence().clone(),
     })
+}
+
+/// Classify one archive event through the export filter. Data batches decoded
+/// with the wide projection become [`Event::Filtered`] carrying only the
+/// requested projection cells for passing rows and `None` for excluded rows.
+/// Gap events (damaged groups) pass through unchanged: those rows cannot be
+/// judged and are reported as gaps.
+pub fn apply_filter(event: Event, filter: Option<&Filter>, output_ids: &[u16]) -> Result<Event> {
+    let Some(filter) = filter.filter(|filter| !filter.is_empty()) else {
+        return Ok(event);
+    };
+    match event {
+        Event::Data(batch) => Ok(Event::Filtered(filter_batch(&batch, filter, output_ids)?)),
+        other => Ok(other),
+    }
+}
+
+fn filter_batch(batch: &Batch, filter: &Filter, output_ids: &[u16]) -> Result<FilteredBatch> {
+    let positions = position_map(batch.columns());
+    for condition in &filter.conditions {
+        if !positions.contains_key(&condition.column) {
+            return Err(Fault::new(
+                Code::Column,
+                batch.origin().offset,
+                format!("filter column {} was not decoded for this group", condition.column),
+            ));
+        }
+    }
+    for id in output_ids {
+        if !positions.contains_key(id) {
+            return Err(Fault::new(
+                Code::State,
+                batch.origin().offset,
+                "decoded batch is missing a projected column",
+            ));
+        }
+    }
+    let count = usize::try_from(batch.span().count())
+        .map_err(|_| Fault::new(Code::Limit, batch.origin().offset, "batch row count cannot be represented"))?;
+    let mut rows = Vec::with_capacity(count);
+    for (_number, cells) in batch.rows() {
+        if filter.evaluate(cells, &positions) {
+            let mut projected = Vec::with_capacity(output_ids.len());
+            for id in output_ids {
+                let position = positions[id];
+                projected.push(cells[position]);
+            }
+            rows.push(Some(projected));
+        } else {
+            rows.push(None);
+        }
+    }
+    FilteredBatch::new(batch.span(), batch.origin(), output_ids.to_vec(), rows)
 }
 
 fn open_exchange<'a, W: Write>(
@@ -92,7 +152,13 @@ fn open_exchange<'a, W: Write>(
 
 fn manifest(schema: &Schema, query: &Query, limits: &Limits) -> Result<Manifest> {
     let plan = query.compile(schema, limits)?;
-    Manifest::from_schema(schema, plan.ids(), query.range, limits)
+    Manifest::from_schema(
+        schema,
+        plan.ids(),
+        query.range,
+        query.filter.clone(),
+        limits,
+    )
 }
 
 pub fn pack_table<R: BufRead, W: Write>(
@@ -141,6 +207,13 @@ pub fn pack_exchange<R: BufRead, W: Write>(
                     Code::Export,
                     gap.origin.offset,
                     "cannot encode uncertain rows as present data",
+                ));
+            }
+            Event::Filtered(batch) => {
+                return Err(Fault::new(
+                    Code::Export,
+                    batch.origin().offset,
+                    "filtered exchange excludes rows and cannot be repacked as a complete archive",
                 ));
             }
         }
