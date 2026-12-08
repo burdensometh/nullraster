@@ -14,8 +14,8 @@ pub fn write_summary(output: &mut impl Write, report: &Summary) -> Result<()> {
     line(output, format_args!("digest\t{}", report.digest))?;
     line(output, format_args!("slot\tabsent\tnull\tvalues\tmin\tmax"))?;
     for (index, column) in report.columns.iter().enumerate() {
-        let minimum = display_value(column.minimum);
-        let maximum = display_value(column.maximum);
+        let minimum = display_value(column.minimum, report.fixed_point);
+        let maximum = display_value(column.maximum, report.fixed_point);
         line(output, format_args!(
             "{index}\t{}\t{}\t{}\t{minimum}\t{maximum}",
             column.absent, column.null, column.values,
@@ -83,8 +83,16 @@ fn write_entry(output: &mut impl Write, number: usize, entry: &Entry) -> Result<
     ))
 }
 
-fn display_value(value: Option<i64>) -> String {
-    value.map(|number| number.to_string()).unwrap_or_else(|| "-".to_owned())
+fn display_value(value: Option<i64>, fixed_point: bool) -> String {
+    value
+        .map(|number| {
+            if fixed_point {
+                super::text::format_fixed(number)
+            } else {
+                number.to_string()
+            }
+        })
+        .unwrap_or_else(|| "-".to_owned())
 }
 
 fn line(output: &mut impl Write, contents: std::fmt::Arguments<'_>) -> Result<()> {

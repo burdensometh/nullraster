@@ -1,6 +1,6 @@
 # NullRaster
 
-NullRaster is a Rust library for interchanging sparse numeric columns. Each absolute row position has one of three states per column. Absent means no field was supplied, explicit null is a supplied empty field, and a signed integer can include zero. Files contain ordered, independently framed row groups with stable column IDs. The library can deliver projected row events or retain a damaged group's original row and byte intervals when its outer framing and row prefix remain verifiable.
+NullRaster is a Rust library for interchanging sparse numeric columns. Each absolute row position has one of three states per column. Absent means no field was supplied, explicit null is a supplied empty field, and a signed number can include zero. Versions 1 and 2 store integers; version 3 stores signed fixed-point readings with four decimal places (units of 1/10000). Files contain ordered, independently framed row groups with stable column IDs. The library can deliver projected row events or retain a damaged group's original row and byte intervals when its outer framing and row prefix remain verifiable.
 
 ## Run
 
@@ -19,6 +19,9 @@ target/release/nullraster export --range 11:22 --columns 7,2,7 --evidence sample
 target/release/nullraster verify range.tsv
 target/release/nullraster inspect --index required sample.nr
 target/release/nullraster audit-archive sample.nr
+
+target/release/nullraster pack samples/fixed.tsv fixed.nr
+target/release/nullraster export --range 20:23 --columns 7,2,7 fixed.nr fixed.tsv
 ```
 
 Input and output can use standard streams where the operation can run sequentially. Output paths require a new file and a filesystem that supports adjacent hard links. The CLI stages file outputs before publishing a completed result. Standard output can already contain a prefix when a later record fails. A consumer should read the exchange footer before treating a transfer as complete.
@@ -33,6 +36,6 @@ Seek readers accept a required index or rebuild from the schema and checked fram
 
 ## Writing and evidence
 
-`archive::ArchiveWriter` accepts dense row groups or sparse column intervals. Dense text starts with `NRINPUT`, a version and a column count. Sparse text starts with `NRSPARSE` and the same schema. See the three files in [samples](samples) and the [wire format](FORMAT.md). `pack --exchange` accepts a completed exchange with unique projected column IDs and no damage gaps.
+`archive::ArchiveWriter` accepts dense row groups or sparse column intervals. Dense text starts with `NRINPUT`, a version and a column count. Sparse text starts with `NRSPARSE` and the same schema. See the five files in [samples](samples) and the [wire format](FORMAT.md); `telemetry.tsv`, `legacy.tsv` and `sparse.tsv` are integer archives, while `fixed.tsv` and `sparse-fixed.tsv` are version 3 fixed-point archives. `pack --exchange` accepts a completed exchange with no damage gaps and collapses repeated projected column IDs to one schema column, preserving their values.
 
 Use `--max-frame`, `--max-columns`, `--max-rows`, `--max-cells`, `--max-groups`, `--max-line`, `--max-working` and `--max-work` for bounded operations. The working-set counter describes logical frame and row buffers. Physical bytes count actual input reads, including duplicate metadata reads in seek or repair. The exchange verifier checks record ordering, requested bounds, duplicate slot equality and the final digest. For a narrow export, the report only covers delivered or explicitly damaged rows.

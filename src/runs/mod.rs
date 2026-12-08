@@ -19,8 +19,8 @@ impl Codec {
     pub fn decode(value: u8, version: Version, offset: u64) -> Result<Self> {
         match (value, version) {
             (0, Version::V1) => Ok(Self::Fixed),
-            (1, Version::V2) => Ok(Self::Absolute),
-            (2, Version::V2) => Ok(Self::Delta),
+            (1, Version::V2 | Version::V3) => Ok(Self::Absolute),
+            (2, Version::V2 | Version::V3) => Ok(Self::Delta),
             _ => Err(Fault::new(Code::Column, offset, "numeric codec is not defined for this version")),
         }
     }
@@ -46,7 +46,7 @@ impl Scale {
     pub fn decode(flags: u8, factor: i32, version: Version, offset: u64) -> Result<Self> {
         match (flags, version) {
             (0, _) if factor == 0 => Ok(Self::UNIT),
-            (1, Version::V2) => Self::new(factor, offset + 1),
+            (1, Version::V2 | Version::V3) => Self::new(factor, offset + 1),
             (0, _) => Err(Fault::new(Code::Scale, offset + 1, "unadvertised multiplier")),
             _ => Err(Fault::new(Code::Scale, offset, "unsupported multiplier flags")),
         }

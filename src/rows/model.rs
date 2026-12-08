@@ -6,12 +6,31 @@ use crate::wire::{Code, Fault, Result};
 pub enum Cell {
     Absent,
     Null,
+    /// A version 1 or 2 integer reading, already multiplied by the column scale.
     Value(i64),
+    /// A version 3 fixed-point reading in units of 1/10000, already multiplied
+    /// by the column scale. It is rendered and parsed with four decimal places.
+    Fixed(i64),
 }
 
 impl Cell {
     pub fn has_value(self) -> bool {
-        matches!(self, Self::Value(_))
+        matches!(self, Self::Value(_) | Self::Fixed(_))
+    }
+
+    pub fn number(self) -> Option<i64> {
+        match self {
+            Self::Value(number) | Self::Fixed(number) => Some(number),
+            Self::Absent | Self::Null => None,
+        }
+    }
+
+    pub fn value(number: i64, fixed_point: bool) -> Self {
+        if fixed_point {
+            Self::Fixed(number)
+        } else {
+            Self::Value(number)
+        }
     }
 }
 

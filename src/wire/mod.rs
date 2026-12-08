@@ -17,6 +17,7 @@ pub const MAGIC: [u8; 8] = *b"NULLRAS\n";
 pub enum Version {
     V1,
     V2,
+    V3,
 }
 
 impl Version {
@@ -24,6 +25,7 @@ impl Version {
         match byte {
             1 => Ok(Self::V1),
             2 => Ok(Self::V2),
+            3 => Ok(Self::V3),
             _ => Err(Fault::new(Code::Version, offset, "unknown archive version")),
         }
     }
@@ -32,7 +34,12 @@ impl Version {
         match self {
             Self::V1 => 1,
             Self::V2 => 2,
+            Self::V3 => 3,
         }
+    }
+
+    pub fn is_fixed_point(self) -> bool {
+        matches!(self, Self::V3)
     }
 }
 

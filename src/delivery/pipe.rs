@@ -2,7 +2,7 @@ use std::io::{BufRead, Read, Seek, Write};
 
 use crate::archive::{ArchiveWriter, IndexMode, Options, SeekReader, StreamReader};
 use crate::meter::{Evidence, Limits};
-use crate::rows::{Column, Event, Query, Schema};
+use crate::rows::{Cell, Column, Event, Query, Schema};
 use crate::wire::{Code, Fault, Result};
 
 use super::{ExchangeReader, ExchangeWriter, Manifest, Summary, TableReader};
@@ -122,11 +122,19 @@ pub fn pack_exchange<R: BufRead, W: Write>(
 ) -> Result<W> {
     let mut reader = ExchangeReader::new(input, limits.clone())?;
     let manifest = reader.manifest();
-    let columns = manifest.columns.iter().map(|column| Column {
-        id: column.id,
-        name: column.name.clone(),
-    }).collect();
+    let slots: Vec<u16> = manifest.ids().collect();
+    let mut first_slots: Vec<usize> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (slot, &id) in slots.iter().enumerate() {
+        if seen.insert(id) {
+            first_slots.push(slot);
+        }
+    }
+    let columns: Vec<Column> = first_slots.iter()
+        .map(|&slot| Column { id: slots[slot], name: manifest.columns[slot].name.clone() })
+        .collect();
     let schema = Schema::new(manifest.version, columns, &limits)?;
+    let width = slots.len();
     let mut writer = ArchiveWriter::new(output, schema, limits)?;
     while let Some(event) = reader.next_event()? {
         match event {
@@ -134,7 +142,8 @@ pub fn pack_exchange<R: BufRead, W: Write>(
                 let count = u32::try_from(batch.span().count()).map_err(|_| {
                     Fault::new(Code::Limit, batch.origin().offset, "batch cannot fit in a group")
                 })?;
-                writer.append(batch.span().start(), count, batch.cells())?;
+                let compacted = compact_duplicates(batch.cells(), width, &first_slots);
+                writer.append(batch.span().start(), count, &compacted)?;
             }
             Event::Gap(gap) => {
                 return Err(Fault::new(
@@ -146,4 +155,14 @@ pub fn pack_exchange<R: BufRead, W: Write>(
         }
     }
     writer.finish(indexed)
+}
+
+fn compact_duplicates(cells: &[Cell], width: usize, first_slots: &[usize]) -> Vec<Cell> {
+    debug_assert!(width != 0, "exchange projection has columns");
+    debug_assert!(cells.len() % width == 0, "exchange row width is consistent");
+    let mut output = Vec::with_capacity(cells.len() / width * first_slots.len());
+    for row in cells.chunks_exact(width) {
+        output.extend(first_slots.iter().map(|&slot| row[slot]));
+    }
+    output
 }

@@ -48,4 +48,23 @@ test ! -e "$tmp/over-limit.tsv"
 grep '9223372036854775807' "$tmp/legacy-audit.tsv" >/dev/null
 grep -- '-9223372036854775808' "$tmp/legacy-audit.tsv" >/dev/null
 
-echo "NullRaster archive, range, recovery, limits, and legacy checks passed"
+"$tool" pack samples/fixed.tsv "$tmp/fixed.nr"
+"$tool" export --stream --chunk 1 "$tmp/fixed.nr" "$tmp/fixed-stream.tsv"
+"$tool" export --seek --index required "$tmp/fixed.nr" "$tmp/fixed-seek.tsv"
+cmp "$tmp/fixed-stream.tsv" "$tmp/fixed-seek.tsv"
+"$tool" export --range 21:22 --columns 7,2,7 --damage report "$tmp/fixed.nr" "$tmp/fixed-range.tsv"
+awk -F '\t' '$1 == "D"' "$tmp/fixed-range.tsv" >"$tmp/fixed-rows.tsv"
+printf 'D\t21\t-5.0000\t~\t-5.0000\n' >"$tmp/fixed-expected.tsv"
+cmp "$tmp/fixed-rows.tsv" "$tmp/fixed-expected.tsv"
+"$tool" pack --exchange "$tmp/fixed-range.tsv" "$tmp/fixed-imported.nr"
+"$tool" export --columns 7,2,7 "$tmp/fixed-imported.nr" "$tmp/fixed-imported.tsv"
+awk -F '\t' '$1 == "D"' "$tmp/fixed-imported.tsv" >"$tmp/fixed-imported-rows.tsv"
+cmp "$tmp/fixed-rows.tsv" "$tmp/fixed-imported-rows.tsv"
+"$tool" pack --sparse samples/sparse-fixed.tsv "$tmp/fixed-sparse.nr"
+"$tool" export "$tmp/fixed-sparse.nr" "$tmp/fixed-sparse.tsv"
+awk -F '\t' '$1 == "D"' "$tmp/fixed-sparse.tsv" >"$tmp/fixed-sparse-rows.tsv"
+awk -F '\t' '$1 == "D"' "$tmp/fixed-seek.tsv" >"$tmp/fixed-dense-rows.tsv"
+cmp "$tmp/fixed-sparse-rows.tsv" "$tmp/fixed-dense-rows.tsv"
+"$tool" verify "$tmp/fixed-imported.tsv" >/dev/null
+
+echo "NullRaster archive, range, recovery, limits, legacy, and fixed-point checks passed"

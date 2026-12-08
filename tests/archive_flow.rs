@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use nullraster::archive::{reindex, Damage, IndexMode, Options, SeekReader, StreamReader};
-use nullraster::delivery::{export_seek, export_stream, pack_sparse, pack_table, ExchangeReader};
+use nullraster::delivery::{export_seek, export_stream, pack_exchange, pack_sparse, pack_table, ExchangeReader};
 use nullraster::meter::{Coverage, Limits};
 use nullraster::rows::{Cell, Event, Query, RowSpan, GROUP_PREFIX};
 use nullraster::wire::{crc32, Code, Fault, FRAME_HEADER, TRAILER_LEN};
@@ -9,6 +9,8 @@ use nullraster::wire::{crc32, Code, Fault, FRAME_HEADER, TRAILER_LEN};
 const TABLE: &[u8] = include_bytes!("../samples/telemetry.tsv");
 const LEGACY: &[u8] = include_bytes!("../samples/legacy.tsv");
 const SPARSE: &[u8] = include_bytes!("../samples/sparse.tsv");
+const FIXED: &[u8] = include_bytes!("../samples/fixed.tsv");
+const SPARSE_FIXED: &[u8] = include_bytes!("../samples/sparse-fixed.tsv");
 
 fn source(indexed: bool) -> Vec<u8> {
     pack_table(TABLE, Vec::new(), Limits::default(), indexed).unwrap()
@@ -206,4 +208,127 @@ fn an_untrusted_frame_header_stops_even_with_damage_reporting() {
         let fault = fault.unwrap();
         assert_eq!((fault.code, fault.offset), (Code::Header, (offset + 12) as u64));
     }
+}
+
+#[test]
+fn fixed_point_round_trips_precisely_through_archive_range_and_exchange() {
+    use nullraster::delivery::format_cell;
+
+    let archive = pack_table(FIXED, Vec::new(), Limits::default(), true).unwrap();
+    let mut seek = SeekReader::open(Cursor::new(&archive), Options::default(), IndexMode::Required).unwrap();
+    let mut rows = Vec::new();
+    while let Some(event) = seek.next_event().unwrap() {
+        let Event::Data(batch) = event else { panic!("expected data") };
+        for (number, cells) in batch.rows() {
+            rows.push((number, cells.to_vec()));
+        }
+    }
+    let expected = vec![
+        (10, vec![Cell::Fixed(1000001250), Cell::Null, Cell::Absent]),
+        (11, vec![Cell::Null, Cell::Absent, Cell::Absent]),
+        (12, vec![Cell::Fixed(1000025000), Cell::Fixed(0), Cell::Absent]),
+        (20, vec![Cell::Absent, Cell::Fixed(40000), Cell::Absent]),
+        (21, vec![Cell::Fixed(-50000), Cell::Null, Cell::Absent]),
+        (22, vec![Cell::Null, Cell::Absent, Cell::Absent]),
+    ];
+    assert_eq!(rows, expected);
+
+    let text: Vec<String> = rows.iter().map(|(number, cells)| format!(
+        "D\t{number}\t{}",
+        cells.iter().map(|&cell| format_cell(cell).to_string()).collect::<Vec<_>>().join("\t")
+    )).collect();
+    assert!(text.contains(&"D\t10\t100000.1250\t~\t-".to_owned()));
+    assert!(text.contains(&"D\t12\t100002.5000\t0.0000\t-".to_owned()));
+    assert!(text.contains(&"D\t21\t-5.0000\t~\t-".to_owned()));
+
+    let options = Options {
+        query: Query { range: Some(RowSpan::new(21, 22).unwrap()), columns: Some(vec![7, 2, 7]) },
+        limits: Limits { cells: 3, ..Limits::default() },
+        ..Options::default()
+    };
+    let mut export = Vec::new();
+    let transfer = export_seek(Cursor::new(&archive), &mut export, options, IndexMode::Required).unwrap();
+    assert_eq!(transfer.exchange.columns[0].minimum, Some(-50000));
+    let mut exchange = ExchangeReader::new(Cursor::new(&export), Limits::default()).unwrap();
+    let Event::Data(batch) = exchange.next_event().unwrap().unwrap() else { panic!("expected data") };
+    assert_eq!(batch.row(21), Some([Cell::Fixed(-50000), Cell::Null, Cell::Fixed(-50000)].as_slice()));
+    exchange.finish().unwrap();
+
+    let full_options = Options::default();
+    let mut full = Vec::new();
+    export_seek(Cursor::new(&archive), &mut full, full_options, IndexMode::Required).unwrap();
+    let repacked = pack_exchange(Cursor::new(&full), Vec::new(), Limits::default(), true).unwrap();
+    let mut reseek = SeekReader::open(Cursor::new(&repacked), Options::default(), IndexMode::Required).unwrap();
+    let mut all = Vec::new();
+    while let Some(event) = reseek.next_event().unwrap() {
+        let Event::Data(batch) = event else { panic!("expected data") };
+        for (number, cells) in batch.rows() {
+            all.push((number, cells.to_vec()));
+        }
+    }
+    assert_eq!(all, expected);
+}
+
+#[test]
+fn out_of_range_fixed_point_value_reports_source_byte_and_delivers_next_group() {
+    // A reading of 500000 units in 1/10000 needs 5e9 raw units. Raising the
+    // multiplier to i32::MAX makes the scaled result exceed i64.
+    let input = b"NRINPUT\t3\t1\nC\t1\treading\nG\t0\t2\nD\t0\t500000.0000\nD\t1\t1.0000\nG\t10\t1\nD\t10\t2.0000\n";
+    let mut bytes = pack_table(&input[..], Vec::new(), Limits::default(), false).unwrap();
+    let group = first_group(&bytes);
+    let column_header = group + FRAME_HEADER + GROUP_PREFIX;
+    let factor = column_header + 4;
+    bytes[column_header + 3] = 1;
+    bytes[factor..factor + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+    let states_len = u32::from_le_bytes(
+        bytes[column_header + 8..column_header + 12].try_into().unwrap(),
+    ) as usize;
+    let value_offset = column_header + 16 + states_len;
+    resign_group(&mut bytes, group);
+    let options = Options { damage: Damage::Report, ..Options::default() };
+    let (events, fault) = push_at(&bytes, &[], options);
+    assert!(fault.is_none());
+    let [Event::Gap(gap), Event::Data(batch)] = events.as_slice() else { panic!("expected gap and data") };
+    assert_eq!(gap.span, RowSpan::new(0, 2).unwrap());
+    assert_eq!((gap.fault.code, gap.fault.offset), (Code::Scale, value_offset as u64));
+    assert_eq!(batch.span(), RowSpan::new(10, 11).unwrap());
+    assert_eq!(batch.row(10), Some([Cell::Fixed(20000)].as_slice()));
+}
+
+#[test]
+fn exchange_import_collapses_duplicate_slots_without_losing_values() {
+    let archive = pack_table(FIXED, Vec::new(), Limits::default(), true).unwrap();
+    let options = Options {
+        query: Query { range: Some(RowSpan::new(21, 22).unwrap()), columns: Some(vec![7, 2, 7]) },
+        ..Options::default()
+    };
+    let mut exchange = Vec::new();
+    export_seek(Cursor::new(&archive), &mut exchange, options, IndexMode::Required).unwrap();
+    let imported = pack_exchange(Cursor::new(&exchange), Vec::new(), Limits::default(), true).unwrap();
+    let mut restored = Vec::new();
+    export_seek(Cursor::new(&imported), &mut restored, Options::default(), IndexMode::Required).unwrap();
+    let mut reader = ExchangeReader::new(Cursor::new(&restored), Limits::default()).unwrap();
+    let Event::Data(batch) = reader.next_event().unwrap().unwrap() else { panic!("expected data") };
+    assert_eq!(batch.columns(), &[7, 2]);
+    assert_eq!(batch.row(21), Some([Cell::Fixed(-50000), Cell::Null].as_slice()));
+}
+
+#[test]
+fn fixed_point_text_form_is_exact_at_signed_extremes() {
+    use nullraster::delivery::{format_fixed, parse_fixed};
+
+    for (text, raw) in [
+        ("100000.1250", 1_000_001_250i64),
+        ("0.0000", 0),
+        ("-5.0000", -50_000),
+        ("922337203685477.5807", i64::MAX),
+        ("-922337203685477.5808", i64::MIN),
+    ] {
+        assert_eq!(parse_fixed(text, 0).unwrap(), raw, "parse {text}");
+        assert_eq!(format_fixed(raw), text, "format {raw}");
+    }
+    for text in ["1.23456", "01.0000", "+1.0000", "-0.0000", "1.", ".5", "1e3", " 1.0"] {
+        assert!(parse_fixed(text, 0).is_err(), "accepted {text}");
+    }
+    assert!(parse_fixed("922337203685477.5808", 0).is_err());
 }

@@ -18,7 +18,7 @@ impl ColumnAudit {
         match cell {
             Cell::Absent => self.absent += 1,
             Cell::Null => self.null += 1,
-            Cell::Value(value) => {
+            Cell::Value(value) | Cell::Fixed(value) => {
                 self.values += 1;
                 self.minimum = Some(self.minimum.map(|other| other.min(value)).unwrap_or(value));
                 self.maximum = Some(self.maximum.map(|other| other.max(value)).unwrap_or(value));
@@ -33,6 +33,7 @@ pub struct Summary {
     pub rows: u64,
     pub lost: u64,
     pub digest: u64,
+    pub fixed_point: bool,
     pub columns: Vec<ColumnAudit>,
 }
 
@@ -60,6 +61,7 @@ impl DeliveryAudit {
                 rows: 0,
                 lost: 0,
                 digest: 0xcbf2_9ce4_8422_2325,
+                fixed_point: manifest.version.is_fixed_point(),
                 columns: vec![ColumnAudit::default(); manifest.columns.len()],
             },
             manifest,
@@ -166,7 +168,7 @@ impl DeliveryAudit {
             match cell {
                 Cell::Absent => self.byte(0),
                 Cell::Null => self.byte(1),
-                Cell::Value(value) => {
+                Cell::Value(value) | Cell::Fixed(value) => {
                     self.byte(2);
                     self.number(value as u64);
                 }

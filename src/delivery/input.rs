@@ -102,7 +102,7 @@ impl<R: BufRead> TableReader<R> {
                 return Err(Fault::new(Code::Interval, offset, "input row number does not match group"));
             }
             for _ in 0..width {
-                cells.push(read_cell(&mut row)?);
+                cells.push(read_cell(&mut row, self.schema.version.is_fixed_point())?);
             }
             row.end()?;
         }

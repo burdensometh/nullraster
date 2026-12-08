@@ -15,7 +15,7 @@ impl State {
         match cell {
             Cell::Absent => Self::Absent,
             Cell::Null => Self::Null,
-            Cell::Value(_) => Self::Value,
+            Cell::Value(_) | Cell::Fixed(_) => Self::Value,
         }
     }
 
@@ -87,20 +87,22 @@ pub struct ValueReader<'a> {
     input: Cursor<'a>,
     codec: Codec,
     scale: Scale,
+    fixed_point: bool,
     previous: Option<i64>,
 }
 
 impl<'a> ValueReader<'a> {
-    pub fn new(input: Cursor<'a>, codec: Codec, scale: Scale) -> Self {
+    pub fn new(input: Cursor<'a>, codec: Codec, scale: Scale, fixed_point: bool) -> Self {
         Self {
             input,
             codec,
             scale,
+            fixed_point,
             previous: None,
         }
     }
 
-    pub fn next_value(&mut self, budget: &mut Budget) -> Result<i64> {
+    pub fn next_value(&mut self, budget: &mut Budget) -> Result<(i64, bool)> {
         let offset = self.input.offset();
         budget.charge(WorkKind::Value, 1, offset)?;
         let token = match self.codec {
@@ -118,7 +120,7 @@ impl<'a> ValueReader<'a> {
         };
         let logical = self.scale.apply(raw, offset)?;
         self.previous = Some(raw);
-        Ok(logical)
+        Ok((logical, self.fixed_point))
     }
 
     pub fn finish(self) -> Result<()> {
@@ -156,9 +158,9 @@ impl ColumnReader<'_> {
                 }
                 State::Value => {
                     for row in run.first..finish {
-                        let value = self.values.next_value(budget)?;
+                        let (value, fixed_point) = self.values.next_value(budget)?;
                         if (begin_output..end_output).contains(&row) {
-                            receive(row, Cell::Value(value));
+                            receive(row, Cell::value(value, fixed_point));
                         }
                     }
                 }

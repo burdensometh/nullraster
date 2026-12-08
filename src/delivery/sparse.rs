@@ -115,7 +115,7 @@ fn read_column<R: BufRead>(
     limits.reserve(Allocation::RowCells, &mut segments, count, offset)?;
     let mut least = group.span().start();
     for _ in 0..count {
-        let (number, segment) = read_segment(input, group.span(), least, scale)?;
+        let (number, segment) = read_segment(input, group.span(), least, scale, schema.version.is_fixed_point())?;
         least = number;
         segments.push(segment);
     }
@@ -128,6 +128,7 @@ fn read_segment<R: BufRead>(
     allowed: RowSpan,
     least: u64,
     scale: Scale,
+    fixed_point: bool,
 ) -> Result<(u64, Segment)> {
     let mut record = take_record(input)?;
     let offset = record.position();
@@ -137,14 +138,14 @@ fn read_segment<R: BufRead>(
         return Err(Fault::new(Code::Interval, offset, "segment overlaps or leaves its group"));
     }
     let cell_offset = record.position();
-    let cell = read_cell(&mut record)?;
+    let cell = read_cell(&mut record, fixed_point)?;
     record.end()?;
     match cell {
         crate::rows::Cell::Absent => {
             return Err(Fault::new(Code::Run, cell_offset, "absent range is implicit"));
         }
         crate::rows::Cell::Null => {}
-        crate::rows::Cell::Value(value) => {
+        crate::rows::Cell::Value(value) | crate::rows::Cell::Fixed(value) => {
             scale.inverse(value, cell_offset)?;
         }
     }

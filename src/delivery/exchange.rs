@@ -246,6 +246,7 @@ impl<R: BufRead> ExchangeReader<R> {
                 self.audit.begin_rows(span, origin, offset)?;
                 let ids: Vec<_> = self.audit.manifest().ids().collect();
                 let width = ids.len();
+                let fixed_point = self.audit.manifest().version.is_fixed_point();
                 let mut cells = Vec::new();
                 let required = self.limits.cell_count(span.count() as usize, width, offset)?;
                 let footprint = Footprint::text(required, self.limits.text_line_bytes, offset)?;
@@ -266,7 +267,7 @@ impl<R: BufRead> ExchangeReader<R> {
                     }
                     let start = cells.len();
                     for _ in 0..width {
-                        cells.push(read_cell(&mut row)?);
+                        cells.push(read_cell(&mut row, fixed_point)?);
                     }
                     row.end()?;
                     self.audit.row(number, &cells[start..], row_offset)?;

@@ -206,7 +206,7 @@ pub fn decode_group(
         };
         let reader = ColumnReader {
             runs: RunReader::new(states, stamp.count),
-            values: ValueReader::new(values, codec, scale),
+            values: ValueReader::new(values, codec, scale, schema.version.is_fixed_point()),
         };
         reader.visit(budget, selected, |row, cell| {
             let base = (row - wanted.start) * width;

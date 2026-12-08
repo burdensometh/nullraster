@@ -23,7 +23,7 @@ impl RepeatedColumn {
         }
         let codec = match version {
             Version::V1 => Codec::Fixed,
-            Version::V2 => Codec::Absolute,
+            Version::V2 | Version::V3 => Codec::Absolute,
         };
         Ok(Self {
             states: Vec::new(),
@@ -46,7 +46,7 @@ impl RepeatedColumn {
         let mut delta = Some(0usize);
         let mut previous: Option<i64> = None;
         for (cell, count) in segments {
-            let Cell::Value(value) = cell else { continue };
+            let Some(value) = cell.number() else { continue };
             if count == 0 {
                 continue;
             }
@@ -84,7 +84,7 @@ impl RepeatedColumn {
         }
         let length = self.state_count.checked_add(count)
             .ok_or_else(|| Fault::new(Code::Run, self.offset, "run length overflow"))?;
-        if let Cell::Value(number) = cell {
+        if let Some(number) = cell.number() {
             self.append_values(number, count)?;
         }
         self.state_count = length;

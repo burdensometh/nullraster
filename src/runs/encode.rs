@@ -34,7 +34,7 @@ fn choose_codec(
     let mut delta_size = Some(0usize);
     let mut previous: Option<i64> = None;
     for cell in cells {
-        if let Cell::Value(logical) = cell {
+        if let Some(logical) = cell.number() {
             let raw = scale.inverse(logical, offset)?;
             absolute = absolute.saturating_add(signed_size(raw));
             delta_size = delta_size.and_then(|count| {
@@ -49,8 +49,8 @@ fn choose_codec(
     }
     match version {
         Version::V1 => Ok(Codec::Fixed),
-        Version::V2 if delta_size.is_some_and(|delta| delta < absolute) => Ok(Codec::Delta),
-        Version::V2 => Ok(Codec::Absolute),
+        Version::V2 | Version::V3 if delta_size.is_some_and(|delta| delta < absolute) => Ok(Codec::Delta),
+        Version::V2 | Version::V3 => Ok(Codec::Absolute),
     }
 }
 
@@ -81,7 +81,7 @@ where
         }
         prior_state = Some(state);
         len += 1;
-        if let Cell::Value(logical) = cell {
+        if let Some(logical) = cell.number() {
             let raw = scale.inverse(logical, offset)?;
             match codec {
                 Codec::Fixed => {
