@@ -84,14 +84,34 @@ impl Frame {
 }
 
 pub fn crc32(input: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in input {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-        }
+    Crc32::new().feed(input).finish()
+}
+
+/// Streaming CRC-32/ISO-HDLC. It lets a drained frame body be integrity
+/// checked without ever holding the whole payload in a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    pub fn new() -> Self {
+        Self { state: u32::MAX }
     }
-    !crc
+
+    pub fn feed(mut self, input: &[u8]) -> Self {
+        for &byte in input {
+            self.state ^= u32::from(byte);
+            for _ in 0..8 {
+                self.state = (self.state >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(self.state & 1)));
+            }
+        }
+        self
+    }
+
+    pub fn finish(self) -> u32 {
+        !self.state
+    }
 }
 
 pub fn make_header(kind: FrameKind, payload: &[u8], offset: u64) -> Result<[u8; FRAME_HEADER]> {
@@ -105,4 +125,35 @@ pub fn make_header(kind: FrameKind, payload: &[u8], offset: u64) -> Result<[u8; 
     let header_crc = crc32(&bytes[..12]);
     bytes[12..].copy_from_slice(&header_crc.to_le_bytes());
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_crc_matches_one_shot_for_every_split() {
+        let data: Vec<u8> = (0..200u32).map(|value| (value % 251) as u8).collect();
+        let expected = crc32(&data);
+        assert_eq!(Crc32::new().feed(&data).finish(), expected);
+        for split in 0..=data.len() {
+            let actual = Crc32::new()
+                .feed(&data[..split])
+                .feed(&data[split..])
+                .finish();
+            assert_eq!(actual, expected, "split at {split}");
+        }
+        // Feeding one byte at a time must produce the same digest.
+        let mut crc = Crc32::new();
+        for byte in &data {
+            crc = crc.feed(std::slice::from_ref(byte));
+        }
+        assert_eq!(crc.finish(), expected);
+    }
+
+    #[test]
+    fn known_crc32_check_value() {
+        // The standard CRC-32/ISO-HDLC check value for "123456789".
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
 }

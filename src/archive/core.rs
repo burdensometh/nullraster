@@ -99,4 +99,36 @@ impl ReaderCore {
         };
         Ok(Some(event))
     }
+
+    /// Build the gap for an in-scope group whose declared payload exceeds the
+    /// frame buffer quota. A body that failed its streamed CRC is reported as
+    /// content damage; a clean body is reported as the quota overrun itself,
+    /// keeping the two categories distinguishable. The retained prefix has
+    /// already established the original row interval and outer framing.
+    pub fn oversize_gap(&mut self, frame: &Frame, stamp: GroupStamp, checksum_ok: bool) -> Event {
+        let window = self
+            .options
+            .query
+            .window(stamp.span)
+            .expect("oversize gaps are only built for in-scope groups");
+        let fault = if checksum_ok {
+            Fault::new(
+                Code::Limit,
+                frame.header.offset + 4,
+                "frame exceeds configured byte limit",
+            )
+        } else {
+            Fault::new(
+                Code::Checksum,
+                frame.header.offset + 8,
+                "oversize frame payload CRC mismatch",
+            )
+        };
+        self.evidence.metrics.add(Counter::GapRows, window.count());
+        Event::Gap(Gap {
+            span: window,
+            origin: frame_origin(frame.header),
+            fault,
+        })
+    }
 }

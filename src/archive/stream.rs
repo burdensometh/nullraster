@@ -1,9 +1,12 @@
 use crate::meter::{Counter, Coverage, Evidence};
 use crate::rows::{Event, GroupStamp, Schema, GROUP_PREFIX};
-use crate::wire::{checked_end, Code, Fault, Frame, FrameDecoder, FrameKind, Result, Trailer, MAGIC, TRAILER_LEN};
+use crate::wire::{
+    checked_end, Code, Fault, FrameDecoder, FrameDelivery, FrameKind, FrameSkip, Result,
+    Trailer, MAGIC, TRAILER_LEN,
+};
 
 use super::core::ReaderCore;
-use super::{Entry, Index, Options};
+use super::{Entry, Index, Options, Damage};
 
 #[derive(Debug)]
 enum Phase {
@@ -31,7 +34,10 @@ pub struct StreamReader {
 impl StreamReader {
     pub fn new(options: Options) -> Self {
         let maximum_payload = options.limits.frame_bytes.min(options.limits.working_bytes);
-        let decoder = FrameDecoder::new(maximum_payload);
+        // Only report mode is allowed to survive an over-quota group by
+        // draining its body and delivering a gap; stop mode stays terminal.
+        let recover_oversize = options.damage == Damage::Report;
+        let decoder = FrameDecoder::with_oversize_recovery(maximum_payload, recover_oversize);
         Self {
             core: ReaderCore::new(options, Coverage::Stream),
             phase: Phase::Magic(0),
@@ -132,8 +138,8 @@ impl StreamReader {
                         },
                     );
                     self.core.physical(before - input.len());
-                    if let Some((frame, kept)) = result? {
-                        self.accept(frame, kept, deliver)?;
+                    if let Some(delivery) = result? {
+                        self.accept(delivery, deliver)?;
                     }
                     self.core.evidence.metrics.observe_frame(self.decoder.peak_bytes());
                 }
@@ -167,14 +173,19 @@ impl StreamReader {
 
     fn accept(
         &mut self,
-        frame: Frame,
-        kept: bool,
+        delivery: FrameDelivery,
         deliver: &mut impl FnMut(&Schema, Event) -> Result<()>,
     ) -> Result<()> {
-        if kept {
+        let (frame, skip) = match delivery {
+            FrameDelivery::Kept(frame) => (frame, None),
+            FrameDelivery::Skipped { frame, reason } => (frame, Some(reason)),
+        };
+        if skip.is_none() {
             self.core.payload(frame.payload.len());
         }
         if matches!(self.phase, Phase::Schema) {
+            // The schema is never skipped: it must be retained in full.
+            debug_assert!(skip.is_none(), "schema frame cannot be drained");
             self.core.schema(&frame)?;
             self.observed = Some(Index::new(frame.header.end));
             self.phase = Phase::Groups;
@@ -187,18 +198,32 @@ impl StreamReader {
                 Err(Fault::new(Code::Schema, frame.header.offset, "unexpected additional schema"))
             }
             FrameKind::Group => {
+                // The prefix is retained for every group disposition, so the
+                // row interval and index entry stay verifiable even when the
+                // body was never buffered.
                 let stamp = GroupStamp::decode(&frame.payload, frame.header.payload_offset)?;
                 observed.push(Entry::new(frame.header, stamp), &self.core.options.limits, frame.header.payload_offset)?;
-                if !kept {
-                    self.core.evidence.metrics.add(Counter::GroupsSkipped, 1);
-                    return Ok(());
+                match skip {
+                    None => {
+                        if let Some(event) = self.core.group(&frame, stamp)? {
+                            deliver(self.core.schema.as_ref().expect("groups follow a valid schema"), event)?;
+                        }
+                        Ok(())
+                    }
+                    Some(FrameSkip::Window) => {
+                        self.core.evidence.metrics.add(Counter::GroupsSkipped, 1);
+                        Ok(())
+                    }
+                    Some(FrameSkip::Oversize { checksum_ok }) => {
+                        let event = self.core.oversize_gap(&frame, stamp, checksum_ok);
+                        deliver(self.core.schema.as_ref().expect("groups follow a valid schema"), event)
+                    }
                 }
-                if let Some(event) = self.core.group(&frame, stamp)? {
-                    deliver(self.core.schema.as_ref().expect("groups follow a valid schema"), event)?;
-                }
-                Ok(())
             }
             FrameKind::Index => {
+                // Index frames are always retained; draining only applies to
+                // group frames under report mode.
+                debug_assert!(skip.is_none(), "index frame cannot be drained");
                 self.core.charge_checksum(&frame)?;
                 let actual = Index::decode(&frame, observed.first_group(), &self.core.options.limits)?;
                 if *observed != actual {

@@ -4,8 +4,8 @@ mod incremental;
 mod trailer;
 
 pub use cursor::{put_i64, put_uvar, Cursor};
-pub use frame::{crc32, make_header, Frame, FrameHeader, FrameKind, FRAME_HEADER};
-pub use incremental::FrameDecoder;
+pub use frame::{crc32, make_header, Crc32, Frame, FrameHeader, FrameKind, FRAME_HEADER};
+pub use incremental::{FrameDecoder, FrameDelivery, FrameSkip};
 pub use trailer::{Trailer, TRAILER_LEN};
 
 use std::fmt;
