@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
@@ -64,6 +64,12 @@ impl Manifest {
 
     pub fn ids(&self) -> impl Iterator<Item = u16> + '_ {
         self.columns.iter().map(|column| column.id)
+    }
+
+    /// Number of distinct source columns feeding the output slots. A column
+    /// repeated across several slots is counted only once.
+    pub fn source_width(&self) -> usize {
+        self.columns.iter().map(|column| column.id).collect::<BTreeSet<_>>().len()
     }
 
     fn write(&self, writer: &mut impl Write, offset: &mut u64, limits: &Limits) -> Result<()> {
@@ -246,12 +252,19 @@ impl<R: BufRead> ExchangeReader<R> {
                 self.audit.begin_rows(span, origin, offset)?;
                 let ids: Vec<_> = self.audit.manifest().ids().collect();
                 let width = ids.len();
-                let mut cells = Vec::new();
-                let required = self.limits.cell_count(span.count() as usize, width, offset)?;
+                let source_width = self.audit.manifest().source_width();
+                let rows = span.count() as usize;
+                // Quota and text-work accounting follow distinct source cells;
+                // the parsed buffer keeps every projected slot and its order.
+                let decoded = self.limits.cell_count(rows, source_width, offset)?;
+                let required = rows.checked_mul(width)
+                    .ok_or_else(|| Fault::new(Code::Limit, offset, "cell count overflow"))?;
                 let footprint = Footprint::text(required, self.limits.text_line_bytes, offset)?;
                 footprint.validate(self.limits.working_bytes, offset)?;
-                self.budget.charge(WorkKind::Text, span.count().saturating_add(required as u64), offset)?;
-                self.limits.reserve(Allocation::RowCells, &mut cells, required, offset)?;
+                self.budget.charge(WorkKind::Text, span.count().saturating_add(decoded as u64), offset)?;
+                let mut cells = Vec::new();
+                cells.try_reserve_exact(required)
+                    .map_err(|_| Fault::new(Code::Limit, offset, "could not reserve row cells"))?;
                 for expected in span.start()..span.end() {
                     let mut row = take_record(&mut self.reader)?;
                     let row_offset = row.position();

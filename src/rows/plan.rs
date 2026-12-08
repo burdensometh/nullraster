@@ -57,6 +57,12 @@ impl Projection {
         self.ids.len()
     }
 
+    /// Number of distinct source columns feeding the output slots. Repeating a
+    /// column in several output positions does not multiply the decode work.
+    pub fn source_width(&self) -> usize {
+        self.slots.len()
+    }
+
     pub fn slots(&self, id: u16) -> &[usize] {
         self.slots.get(&id).map(Vec::as_slice).unwrap_or_default()
     }

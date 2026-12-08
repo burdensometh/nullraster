@@ -169,15 +169,27 @@ pub fn decode_group(
     let width = plan.width();
     let wanted = stamp.span.local(window)
         .ok_or_else(|| Fault::new(Code::Interval, offset, "window does not belong to group"))?;
-    let cells_count = limits.cell_count(wanted.len(), width, offset + 8)?;
+    // Decode effort is bounded by the distinct source columns feeding the
+    // projection, not by how many output slots repeat each of them. The cell
+    // quota and projection work therefore count each source column only once
+    // per row, even when its ID occupies several output slots.
+    let decoded_count = limits.cell_count(wanted.len(), plan.source_width(), offset + 8)?;
+    budget.charge(WorkKind::Projection, decoded_count as u64, offset + 8)?;
+    metrics.observe_cells(decoded_count);
+    // The single row buffer still holds one cell per projected slot per row,
+    // so repeated columns and output slot ordering are preserved exactly;
+    // cells for an omitted source column stay in their absent initial state.
+    // Its size is a working-memory concern, bounded by --max-working, while
+    // the decode quota above (--max-cells) is shared across repeated slots.
+    let cells_count = wanted.len().checked_mul(width)
+        .ok_or_else(|| Fault::new(Code::Limit, offset + 8, "cell count overflow"))?;
     let footprint = Footprint::decode(frame.payload.len(), cells_count, offset + 8)?;
     let bytes = footprint.validate(limits.working_bytes, offset + 8)?;
     metrics.observe_working_set(bytes);
-    budget.charge(WorkKind::Projection, cells_count as u64, offset + 8)?;
     let mut dense = Vec::new();
-    limits.reserve(Allocation::RowCells, &mut dense, cells_count, offset + 8)?;
+    dense.try_reserve_exact(cells_count)
+        .map_err(|_| Fault::new(Code::Limit, offset + 8, "could not reserve row cells"))?;
     dense.resize(cells_count, Cell::Absent);
-    metrics.observe_cells(cells_count);
     let mut input = Cursor::new(&frame.payload, offset)?;
     input.bytes(GROUP_PREFIX)?;
     let mut seen = BTreeSet::new();
@@ -223,7 +235,7 @@ pub fn decode_group(
         checksum: frame.header.checksum,
     };
     let batch = Batch::new(window, origin, plan.ids().to_vec(), dense)?;
-    metrics.add(Counter::DeliveredCells, cells_count as u64);
+    metrics.add(Counter::DeliveredCells, decoded_count as u64);
     metrics.add(Counter::DeliveredRows, window.count());
     Ok(batch)
 }

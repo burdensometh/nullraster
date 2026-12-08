@@ -136,7 +136,9 @@ impl DeliveryAudit {
         let count = usize::try_from(span.count())
             .map_err(|_| Fault::new(Code::Limit, at, "record row count cannot be represented"))?;
         self.limits.check_rows(count, at)?;
-        self.limits.cell_count(count, self.manifest.columns.len(), at)?;
+        // The cell quota bounds distinct decoded source cells; repeated slots
+        // for the same projected column share that work.
+        self.limits.cell_count(count, self.manifest.source_width(), at)?;
         self.extent(b'B', span, origin, at)?;
         self.pending = Some(Pending { cursor: span.start(), end: span.end() });
         Ok(())

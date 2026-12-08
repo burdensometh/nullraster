@@ -80,7 +80,9 @@ fn bounded_range_validates_only_relevant_payloads_with_duplicate_projection() {
     assert_eq!(batch.row(21), Some(range_expected.as_slice()));
     assert!(seek.next_event().unwrap().is_none());
     assert_eq!(seek.evidence().metrics.groups_skipped, 1);
-    assert_eq!(seek.evidence().metrics.peak_cells, 3);
+    // The duplicate projection slot does not add decode work: two distinct
+    // source columns over one row give a two-cell decode peak.
+    assert_eq!(seek.evidence().metrics.peak_cells, 2);
 
     let mut streamed = Vec::new();
     let report = export_stream(Cursor::new(&bytes), &mut streamed, options, 1).unwrap();
