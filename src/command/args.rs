@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nullraster::archive::{Damage, IndexMode, Options};
 use nullraster::meter::Limits;
@@ -47,6 +47,18 @@ pub enum Command {
         limits: Limits,
         evidence: bool,
     },
+    Merge {
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        limits: Limits,
+        mode: IndexMode,
+        evidence: bool,
+        provenance: Option<PathBuf>,
+    },
+    Provenance {
+        input: PathBuf,
+        limits: Limits,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +69,8 @@ enum Kind {
     Audit,
     Verify,
     Repair,
+    Merge,
+    Provenance,
 }
 
 impl Kind {
@@ -68,6 +82,8 @@ impl Kind {
             "audit-archive" => Ok(Self::Audit),
             "verify" => Ok(Self::Verify),
             "repair-index" => Ok(Self::Repair),
+            "merge" | "merge-shards" => Ok(Self::Merge),
+            "provenance" | "lineage" | "sources" => Ok(Self::Provenance),
             _ => Err(problem(format!("unknown command {value}"))),
         }
     }
@@ -75,7 +91,10 @@ impl Kind {
     fn positionals(self) -> usize {
         match self {
             Self::Pack | Self::Export | Self::Repair => 2,
-            Self::Inspect | Self::Audit | Self::Verify => 1,
+            Self::Inspect | Self::Audit | Self::Verify | Self::Provenance => 1,
+            // Merge takes one or more shards followed by the output path;
+            // its count is validated separately.
+            Self::Merge => 0,
         }
     }
 
@@ -85,8 +104,12 @@ impl Kind {
             | "--max-line" | "--max-work" | "--max-working" => true,
             "--no-index" | "--exchange" | "--sparse" => self == Self::Pack,
             "--stream" | "--seek" | "--chunk" | "--columns" | "--damage" => self == Self::Export,
-            "--range" | "--index" => matches!(self, Self::Inspect | Self::Export | Self::Audit),
-            "--evidence" => matches!(self, Self::Export | Self::Repair),
+            "--range" | "--index" => matches!(
+                self,
+                Self::Inspect | Self::Export | Self::Audit | Self::Merge
+            ),
+            "--evidence" => matches!(self, Self::Export | Self::Repair | Self::Merge),
+            "--provenance" => self == Self::Merge,
             _ => false,
         }
     }
@@ -102,6 +125,7 @@ struct Flags {
     sparse: bool,
     evidence: bool,
     chunk: usize,
+    provenance: Option<PathBuf>,
 }
 
 impl Default for Flags {
@@ -116,6 +140,7 @@ impl Default for Flags {
             sparse: false,
             evidence: false,
             chunk: 32 * 1024,
+            provenance: None,
         }
     }
 }
@@ -135,18 +160,24 @@ impl Flags {
                 }
             }
             "--evidence" => self.evidence = true,
+            "--provenance" => {
+                self.provenance = Some(PathBuf::from(read_flag(arguments, flag)?));
+            }
             "--range" => {
                 let span = read_flag(arguments, flag)?;
-                let (start, end) = span.split_once(':')
+                let (start, end) = span
+                    .split_once(':')
                     .ok_or_else(|| problem("range must be START:END"))?;
                 let from = number(start, flag)?;
                 let to = number(end, flag)?;
-                self.options.query.range = Some(RowSpan::new(from, to)
-                    .map_err(|_| problem("range end precedes its start"))?);
+                self.options.query.range = Some(
+                    RowSpan::new(from, to).map_err(|_| problem("range end precedes its start"))?,
+                );
             }
             "--columns" => {
                 let value = read_flag(arguments, flag)?;
-                self.options.query.columns = Some(read_columns(&value, self.options.limits.columns)?);
+                self.options.query.columns =
+                    Some(read_columns(&value, self.options.limits.columns)?);
             }
             "--index" => {
                 self.mode = match read_flag(arguments, flag)?.as_str() {
@@ -189,8 +220,55 @@ impl Flags {
     }
 
     fn into_command(self, kind: Kind, mut paths: Vec<PathBuf>) -> Result<Command> {
+        if kind == Kind::Merge {
+            if paths.len() < 2 {
+                return Err(problem(
+                    "merge requires one or more SHARD inputs followed by the OUTPUT path",
+                ));
+            }
+            let output = paths.pop().expect("merge output");
+            let dash = Path::new("-");
+            if paths
+                .iter()
+                .chain(std::iter::once(&output))
+                .any(|path| path.as_path() == dash)
+            {
+                return Err(problem(
+                    "merge requires file paths; standard streams are not supported",
+                ));
+            }
+            if self
+                .provenance
+                .as_ref()
+                .is_some_and(|path| path.as_path() == dash)
+            {
+                return Err(problem(
+                    "--provenance names a report file, not standard output",
+                ));
+            }
+            return Ok(Command::Merge {
+                inputs: paths,
+                output,
+                limits: self.options.limits.clone(),
+                mode: self.mode,
+                evidence: self.evidence,
+                provenance: self.provenance,
+            });
+        }
+        if kind == Kind::Provenance {
+            if paths.len() != 1 {
+                return Err(problem("provenance expects exactly one archive path"));
+            }
+            return Ok(Command::Provenance {
+                input: paths.pop().expect("provenance input"),
+                limits: self.options.limits.clone(),
+            });
+        }
         if paths.len() != kind.positionals() {
-            return Err(problem(format!("expected {} path arguments", kind.positionals())));
+            return Err(problem(format!(
+                "expected {} path arguments",
+                kind.positionals()
+            )));
         }
         let output = if paths.len() == 2 { paths.pop() } else { None };
         let input = paths.pop().expect("argument count checked");
@@ -215,7 +293,13 @@ impl Flags {
                 if !stream && self.seen.contains("--chunk") {
                     return Err(problem("chunk selection requires stream access"));
                 }
-                if self.options.query.columns.as_ref().is_some_and(|ids| ids.len() > limits.columns) {
+                if self
+                    .options
+                    .query
+                    .columns
+                    .as_ref()
+                    .is_some_and(|ids| ids.len() > limits.columns)
+                {
                     return Err(problem("column list exceeds configured projection width"));
                 }
                 Ok(Command::Export {
@@ -228,7 +312,11 @@ impl Flags {
                     evidence: self.evidence,
                 })
             }
-            Kind::Inspect => Ok(Command::Inspect { input, options: self.options, mode: self.mode }),
+            Kind::Inspect => Ok(Command::Inspect {
+                input,
+                options: self.options,
+                mode: self.mode,
+            }),
             Kind::Audit => {
                 let is_pipe = input == PathBuf::from("-");
                 if is_pipe && self.seen.contains("--index") {
@@ -250,6 +338,10 @@ impl Flags {
                 limits,
                 evidence: self.evidence,
             }),
+            // Merge and Provenance return from the arity-specific block above.
+            Kind::Merge | Kind::Provenance => {
+                Err(problem("internal error: command arity was not handled"))
+            }
         }
     }
 }
@@ -261,7 +353,9 @@ pub fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Command> {
     if first == "--help" || first == "help" {
         return Ok(Command::Help);
     }
-    let name = first.to_str().ok_or_else(|| problem("command must be Unicode"))?;
+    let name = first
+        .to_str()
+        .ok_or_else(|| problem("command must be Unicode"))?;
     let kind = Kind::parse(name)?;
     let mut paths = Vec::new();
     let mut flags = Flags::default();
@@ -288,8 +382,12 @@ pub fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Command> {
 }
 
 fn read_flag(arguments: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<String> {
-    let argument = arguments.next().ok_or_else(|| problem(format!("{flag} needs a value")))?;
-    argument.into_string().map_err(|_| problem(format!("{flag} requires a Unicode value")))
+    let argument = arguments
+        .next()
+        .ok_or_else(|| problem(format!("{flag} needs a value")))?;
+    argument
+        .into_string()
+        .map_err(|_| problem(format!("{flag} requires a Unicode value")))
 }
 
 fn read_columns(value: &str, limit: usize) -> Result<Vec<u16>> {
@@ -301,7 +399,9 @@ fn read_columns(value: &str, limit: usize) -> Result<Vec<u16>> {
     if count > limit.max(u16::MAX as usize) {
         return Err(problem("too many projected columns"));
     }
-    columns.try_reserve_exact(count).map_err(|_| problem("cannot reserve column selection"))?;
+    columns
+        .try_reserve_exact(count)
+        .map_err(|_| problem("cannot reserve column selection"))?;
     for field in value.split(',') {
         let id = number(field, "--columns")?;
         if id == 0 {
@@ -314,9 +414,13 @@ fn read_columns(value: &str, limit: usize) -> Result<Vec<u16>> {
 
 fn number<T: std::str::FromStr>(value: &str, flag: &str) -> Result<T> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(problem(format!("{flag} expects a nonnegative decimal integer")));
+        return Err(problem(format!(
+            "{flag} expects a nonnegative decimal integer"
+        )));
     }
-    value.parse().map_err(|_| problem(format!("{flag} value is out of range")))
+    value
+        .parse()
+        .map_err(|_| problem(format!("{flag} value is out of range")))
 }
 
 fn problem(description: impl Into<String>) -> CommandError {

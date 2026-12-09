@@ -1,6 +1,8 @@
 use crate::meter::{Counter, Coverage, Evidence};
 use crate::rows::{Event, GroupStamp, Schema, GROUP_PREFIX};
-use crate::wire::{checked_end, Code, Fault, Frame, FrameDecoder, FrameKind, Result, Trailer, MAGIC, TRAILER_LEN};
+use crate::wire::{
+    checked_end, Code, Fault, Frame, FrameDecoder, FrameKind, Result, Trailer, MAGIC, TRAILER_LEN,
+};
 
 use super::core::ReaderCore;
 use super::{Entry, Index, Options};
@@ -65,7 +67,11 @@ impl StreamReader {
         self.observed.as_ref()
     }
 
-    pub fn push(&mut self, input: &[u8], mut deliver: impl FnMut(Event) -> Result<()>) -> Result<()> {
+    pub fn push(
+        &mut self,
+        input: &[u8],
+        mut deliver: impl FnMut(Event) -> Result<()>,
+    ) -> Result<()> {
         self.push_records(input, |_, event| deliver(event))
     }
 
@@ -101,7 +107,11 @@ impl StreamReader {
                     if let Some(bad) = expected.iter().zip(input).position(|(a, b)| a != b) {
                         self.position = checked_end(self.position, bad + 1)?;
                         self.core.physical(bad + 1);
-                        return Err(Fault::new(Code::Magic, self.position - 1, "archive magic mismatch"));
+                        return Err(Fault::new(
+                            Code::Magic,
+                            self.position - 1,
+                            "archive magic mismatch",
+                        ));
                     }
                     *used += len;
                     input = &input[len..];
@@ -135,9 +145,17 @@ impl StreamReader {
                     if let Some((frame, kept)) = result? {
                         self.accept(frame, kept, deliver)?;
                     }
-                    self.core.evidence.metrics.observe_frame(self.decoder.peak_bytes());
+                    self.core
+                        .evidence
+                        .metrics
+                        .observe_frame(self.decoder.peak_bytes());
                 }
-                Phase::Trailer { index_offset, index_end, bytes, used } => {
+                Phase::Trailer {
+                    index_offset,
+                    index_end,
+                    bytes,
+                    used,
+                } => {
                     let len = input.len().min(TRAILER_LEN - *used);
                     bytes[*used..*used + len].copy_from_slice(&input[..len]);
                     *used += len;
@@ -157,7 +175,11 @@ impl StreamReader {
                     }
                 }
                 Phase::Complete => {
-                    return Err(Fault::new(Code::Trailing, self.position, "data after archive footer"));
+                    return Err(Fault::new(
+                        Code::Trailing,
+                        self.position,
+                        "data after archive footer",
+                    ));
                 }
                 Phase::Failed => unreachable!("failed phase is checked before consuming"),
             }
@@ -180,27 +202,42 @@ impl StreamReader {
             self.phase = Phase::Groups;
             return Ok(());
         }
-        let observed = self.observed.as_mut()
+        let observed = self
+            .observed
+            .as_mut()
             .ok_or_else(|| Fault::new(Code::State, frame.header.offset, "group before schema"))?;
         match frame.header.kind {
-            FrameKind::Schema => {
-                Err(Fault::new(Code::Schema, frame.header.offset, "unexpected additional schema"))
-            }
+            FrameKind::Schema => Err(Fault::new(
+                Code::Schema,
+                frame.header.offset,
+                "unexpected additional schema",
+            )),
             FrameKind::Group => {
                 let stamp = GroupStamp::decode(&frame.payload, frame.header.payload_offset)?;
-                observed.push(Entry::new(frame.header, stamp), &self.core.options.limits, frame.header.payload_offset)?;
+                observed.push(
+                    Entry::new(frame.header, stamp),
+                    &self.core.options.limits,
+                    frame.header.payload_offset,
+                )?;
                 if !kept {
                     self.core.evidence.metrics.add(Counter::GroupsSkipped, 1);
                     return Ok(());
                 }
                 if let Some(event) = self.core.group(&frame, stamp)? {
-                    deliver(self.core.schema.as_ref().expect("groups follow a valid schema"), event)?;
+                    deliver(
+                        self.core
+                            .schema
+                            .as_ref()
+                            .expect("groups follow a valid schema"),
+                        event,
+                    )?;
                 }
                 Ok(())
             }
             FrameKind::Index => {
                 self.core.charge_checksum(&frame)?;
-                let actual = Index::decode(&frame, observed.first_group(), &self.core.options.limits)?;
+                let actual =
+                    Index::decode(&frame, observed.first_group(), &self.core.options.limits)?;
                 if *observed != actual {
                     return Err(Fault::new(
                         Code::Index,
@@ -216,6 +253,13 @@ impl StreamReader {
                 };
                 Ok(())
             }
+            FrameKind::Provenance => {
+                // Merge lineage catalog: validate its integrity but ordinary
+                // row streaming has no use for its contents.
+                self.core.charge_checksum(&frame)?;
+                frame.verify()?;
+                Ok(())
+            }
         }
     }
 
@@ -227,7 +271,11 @@ impl StreamReader {
                 return Ok(());
             }
             Phase::Failed => {
-                return Err(Fault::new(Code::State, self.position, "cannot finish a failed stream"));
+                return Err(Fault::new(
+                    Code::State,
+                    self.position,
+                    "cannot finish a failed stream",
+                ));
             }
             _ => {}
         }
@@ -239,6 +287,10 @@ impl StreamReader {
             _ => unreachable!(),
         };
         self.phase = Phase::Failed;
-        Err(Fault::new(Code::Truncated, self.position, format!("incomplete {missed}")))
+        Err(Fault::new(
+            Code::Truncated,
+            self.position,
+            format!("incomplete {missed}"),
+        ))
     }
 }

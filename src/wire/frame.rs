@@ -7,6 +7,10 @@ pub enum FrameKind {
     Schema = 1,
     Group = 2,
     Index = 3,
+    /// Merge lineage catalog: one per merged archive, placed between the
+    /// last group frame and the index frame. Ignored by ordinary readers
+    /// that only need row events.
+    Provenance = 4,
 }
 
 impl FrameKind {
@@ -15,6 +19,7 @@ impl FrameKind {
             1 => Ok(Self::Schema),
             2 => Ok(Self::Group),
             3 => Ok(Self::Index),
+            4 => Ok(Self::Provenance),
             _ => Err(Fault::new(Code::Header, offset, "unknown frame kind")),
         }
     }
@@ -55,7 +60,11 @@ impl FrameHeader {
 
     pub fn enforce(self, max_bytes: usize) -> Result<Self> {
         if self.length > max_bytes {
-            return Err(Fault::new(Code::Limit, self.offset + 4, "frame exceeds configured byte limit"));
+            return Err(Fault::new(
+                Code::Limit,
+                self.offset + 4,
+                "frame exceeds configured byte limit",
+            ));
         }
         Ok(self)
     }
@@ -77,7 +86,11 @@ impl Frame {
             ));
         }
         if crc32(&self.payload) != self.header.checksum {
-            return Err(Fault::new(Code::Checksum, self.header.offset + 8, "payload CRC mismatch"));
+            return Err(Fault::new(
+                Code::Checksum,
+                self.header.offset + 8,
+                "payload CRC mismatch",
+            ));
         }
         Ok(())
     }

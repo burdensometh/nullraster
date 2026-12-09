@@ -48,4 +48,45 @@ test ! -e "$tmp/over-limit.tsv"
 grep '9223372036854775807' "$tmp/legacy-audit.tsv" >/dev/null
 grep -- '-9223372036854775808' "$tmp/legacy-audit.tsv" >/dev/null
 
-echo "NullRaster archive, range, recovery, limits, and legacy checks passed"
+# --- merge shards: identical column IDs/names, different column order ---
+printf 'NRINPUT\t2\t3\nC\t7\tsignal\nC\t2\tbaseline\nC\t19\tunused\nG\t10\t3\nD\t10\t100000\t~\t-\nD\t11\t~\t-\t-\nD\t12\t100002\t0\t-\n' >"$tmp/merge-a.tsv"
+printf 'NRINPUT\t2\t3\nC\t2\tbaseline\nC\t7\tsignal\nC\t19\tunused\nG\t20\t3\nD\t20\t4\t-\t-\nD\t21\t~\t-5\t-\nD\t22\t-\t~\t-\n' >"$tmp/merge-b.tsv"
+"$tool" pack "$tmp/merge-a.tsv" "$tmp/merge-a.nr"
+"$tool" pack "$tmp/merge-b.tsv" "$tmp/merge-b.nr"
+"$tool" merge "$tmp/merge-a.nr" "$tmp/merge-b.nr" "$tmp/merged.nr" >"$tmp/merge-prov.tsv"
+"$tool" provenance "$tmp/merged.nr" >"$tmp/merge-prov-reopen.tsv"
+cmp "$tmp/merge-prov.tsv" "$tmp/merge-prov-reopen.tsv"
+awk -F '\t' -v path="$tmp/merge-a.nr" '$1 ~ /^[0-9]+$/ && $3 == path {if ($4 != 10 || $5 != 13 || $6 != 57) exit 1; found=1} END {exit !found}' "$tmp/merge-prov-reopen.tsv"
+awk -F '\t' -v path="$tmp/merge-b.nr" '$1 ~ /^[0-9]+$/ && $3 == path {if ($4 != 20 || $5 != 23) exit 1; found=1} END {exit !found}' "$tmp/merge-prov-reopen.tsv"
+"$tool" export "$tmp/merged.nr" "$tmp/merged-exchange.tsv"
+awk -F '\t' '$1 == "D"' "$tmp/merged-exchange.tsv" >"$tmp/merged-rows.tsv"
+printf 'D\t10\t100000\t~\t-\nD\t11\t~\t-\t-\nD\t12\t100002\t0\t-\nD\t20\t-\t4\t-\nD\t21\t-5\t~\t-\nD\t22\t~\t-\t-\n' >"$tmp/merged-expected.tsv"
+cmp "$tmp/merged-rows.tsv" "$tmp/merged-expected.tsv"
+"$tool" verify "$tmp/merged-exchange.tsv" >"$tmp/merged-verify.tsv"
+awk -F '\t' '$1 == "rows" && $2 == 6 {found=1} END {exit !found}' "$tmp/merged-verify.tsv"
+
+# overlapping row ranges must name both sources and leave no target archive
+printf 'NRINPUT\t2\t3\nC\t7\tsignal\nC\t2\tbaseline\nC\t19\tunused\nG\t11\t3\nD\t11\t9\t~\t-\nD\t12\t8\t1\t-\nD\t13\t7\t2\t-\n' >"$tmp/merge-c.tsv"
+"$tool" pack "$tmp/merge-c.tsv" "$tmp/merge-c.nr"
+if "$tool" merge "$tmp/merge-a.nr" "$tmp/merge-c.nr" "$tmp/merge-overlap.nr" 2>"$tmp/merge-overlap.log"; then
+    echo "overlapping shards were accepted" >&2
+    exit 1
+fi
+grep -F "$tmp/merge-a.nr" "$tmp/merge-overlap.log" >/dev/null
+grep -F "$tmp/merge-c.nr" "$tmp/merge-overlap.log" >/dev/null
+grep 'overlap' "$tmp/merge-overlap.log" >/dev/null
+test ! -e "$tmp/merge-overlap.nr"
+test -z "$(find "$tmp" -name '.nullraster-*.part' -print -quit)"
+
+# a damaged group must report the shard and fault offset, and publish nothing
+cp "$tmp/merge-a.nr" "$tmp/merge-bad.nr"
+printf '\377' | dd of="$tmp/merge-bad.nr" bs=1 seek=120 count=1 conv=notrunc status=none
+if "$tool" merge "$tmp/merge-bad.nr" "$tmp/merge-b.nr" "$tmp/merge-bad-out.nr" 2>"$tmp/merge-bad.log"; then
+    echo "corrupt shard was accepted" >&2
+    exit 1
+fi
+grep -F "$tmp/merge-bad.nr" "$tmp/merge-bad.log" >/dev/null
+grep 'checksum@' "$tmp/merge-bad.log" >/dev/null
+test ! -e "$tmp/merge-bad-out.nr"
+
+echo "NullRaster archive, range, recovery, limits, merge lineage, and legacy checks passed"

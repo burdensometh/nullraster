@@ -4,7 +4,7 @@ Integer fields use little-endian byte order. Offsets and row coordinates are zer
 
 | Frame offset | Size | Field |
 | --- | --- | --- |
-| 0 | 1 | Kind, 1 schema, 2 group, 3 index |
+| 0 | 1 | Kind, 1 schema, 2 group, 3 index, 4 provenance |
 | 1 | 3 | Reserved zeros |
 | 4 | 4 | Payload byte length |
 | 8 | 4 | Payload CRC |
@@ -29,6 +29,12 @@ State sections use a tag followed by a positive canonical unsigned base-128 leng
 Version 1 uses codec 0, fixed signed i64 tokens and no multiplier. Version 2 offers codec 1 for absolute ZigZag varints and codec 2 for an absolute initial ZigZag value and signed ZigZag differences. Delta state is the preceding **raw numeric** token result; absent and null leave it unchanged. Each column in each group has independent delta state. Multiplier flag 1 names an exact, nonzero signed integer multiplier. The decoder applies it after reconstructing raw values. Checked arithmetic is used for both operations.
 
 The index payload has a u32 entry count then 32 bytes per entry. An entry consists of u64 row start, u64 row end, u64 frame offset, u32 frame length including the header, and u32 group payload CRC. Entries enumerate every group in physical order. The 20-byte footer contains `NRTX`, u64 index offset, u32 total index frame bytes and a CRC of the preceding 16 footer bytes.
+
+### Merge provenance frame (kind 4)
+
+A `merge` output is an ordinary indexed archive whose groups are re-encoded in the first shard's schema order, with one kind-4 provenance frame placed immediately after the last group frame and before the index frame. Readers that only decode rows verify and skip this frame; the index still binds directly to the group region. The provenance payload begins with u8 catalog version `1`, then u16 source count. Each source record contains: u16 ordinal, u32 UTF-8 name length and name bytes (the path as supplied to `merge`), u64 source file size, u64 FNV-1a-64 fingerprint of the complete source bytes (basis `0xcbf29ce484222325`, prime `0x100000001b3`), u8 schema version, u16 column count and that many `u16 ID, u8 name length, name bytes` columns in the source's own order, and u32 decoded group count. After the sources comes a u32 record count and one record per merged group: u16 source ordinal; u64/u64 source row start/end; u64 source frame offset, u64 source frame end and u32 source payload CRC; then u64/u64 merged row start/end and u64 merged frame offset, u64 merged frame end and u32 merged payload CRC. All integers are little-endian and every section must be consumed exactly. The `provenance` command walks frames physically and prints these tables; `repair-index` copies only the group prefix and therefore drops the provenance frame when it rebuilds metadata.
+
+Merging requires every shard to declare the same positive column IDs with identical ID→name mappings; schema column order may differ. Groups are decoded with the full three-state model (so omitted columns stay absent and supplied empty fields stay explicit null; multipliers and codecs are normalized to logical signed values) and re-encoded. All groups are sorted by absolute row start; half-open ranges from different shards must not overlap (adjacent or gapped ranges are allowed). Any schema disagreement, cross-shard overlap or damaged/unreadable group aborts the merge with the source name/ordinal, row interval and byte offset; the CLI stages the output and publishes the path only after success, so a failed merge leaves no target archive.
 
 ## Text forms
 
