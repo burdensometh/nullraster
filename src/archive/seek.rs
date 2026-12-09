@@ -112,7 +112,7 @@ impl<R: Read + Seek> SeekReader<R> {
     }
 }
 
-fn read_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, offset: u64, bytes: &mut [u8]) -> Result<()> {
+pub(crate) fn read_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, offset: u64, bytes: &mut [u8]) -> Result<()> {
     input.seek(SeekFrom::Start(offset)).map_err(|error| Fault::io(error, offset))?;
     let result = read_exact_at(input, bytes, offset);
     let count = match &result {
@@ -123,7 +123,7 @@ fn read_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, offset: u64, b
     result
 }
 
-fn header_at(
+pub(crate) fn header_at(
     input: &mut (impl Read + Seek),
     core: &mut ReaderCore,
     offset: u64,
@@ -141,7 +141,7 @@ fn header_at(
     Ok(header)
 }
 
-fn frame_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, header: FrameHeader) -> Result<Frame> {
+pub(crate) fn frame_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, header: FrameHeader) -> Result<Frame> {
     if header.length > core.options.limits.working_bytes {
         return Err(Fault::new(
             Code::Limit,
@@ -157,7 +157,7 @@ fn frame_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, header: Frame
     Ok(Frame { header, payload })
 }
 
-fn stamp_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, header: FrameHeader) -> Result<GroupStamp> {
+pub(crate) fn stamp_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, header: FrameHeader) -> Result<GroupStamp> {
     if header.length < GROUP_PREFIX {
         return Err(Fault::new(Code::Truncated, header.end, "group prefix is truncated"));
     }
@@ -166,7 +166,7 @@ fn stamp_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, header: Frame
     GroupStamp::decode(&prefix, header.payload_offset)
 }
 
-fn footer_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, first: u64, end: u64) -> Result<Trailer> {
+pub(crate) fn footer_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, first: u64, end: u64) -> Result<Trailer> {
     if end.saturating_sub(first) < TRAILER_LEN as u64 {
         return Err(Fault::new(Code::Index, end, "archive does not include a footer"));
     }
@@ -180,7 +180,7 @@ fn footer_at(input: &mut (impl Read + Seek), core: &mut ReaderCore, first: u64, 
     Ok(trailer)
 }
 
-fn load_index(
+pub(crate) fn load_index(
     input: &mut (impl Read + Seek),
     core: &mut ReaderCore,
     footer: Trailer,
@@ -212,7 +212,7 @@ fn load_index(
     Ok(index)
 }
 
-fn rebuild(
+pub(crate) fn rebuild(
     input: &mut (impl Read + Seek),
     core: &mut ReaderCore,
     first: u64,

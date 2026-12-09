@@ -1,5 +1,5 @@
 use crate::meter::{Budget, Counter, Coverage, Evidence, Metrics, WorkKind};
-use crate::rows::{decode_group, Event, Gap, GroupStamp, Projection, Schema};
+use crate::rows::{decode_group, Batch, Event, Gap, GroupStamp, Projection, RowSpan, Schema};
 use crate::wire::{Code, Fault, Frame, FrameKind, Result, FRAME_HEADER};
 
 use super::{frame_origin, Damage, Options};
@@ -98,5 +98,33 @@ impl ReaderCore {
             Err(fault) => return Err(fault),
         };
         Ok(Some(event))
+    }
+
+    /// Decode one physical group exactly once against a caller-supplied shared
+    /// projection and bounding window. The batch fan-out layer reprojects the
+    /// returned matrix into every request's own window and column order.
+    pub(crate) fn decode_shared(
+        &mut self,
+        frame: &Frame,
+        stamp: GroupStamp,
+        plan: &Projection,
+        window: RowSpan,
+    ) -> Result<Batch> {
+        let schema = self.schema.as_ref()
+            .ok_or_else(|| Fault::new(Code::State, frame.header.offset, "missing schema"))?;
+        let result = decode_group(
+            frame,
+            stamp,
+            schema,
+            plan,
+            window,
+            &self.options.limits,
+            &mut self.budget,
+            &mut self.evidence.metrics,
+        );
+        self.finish_work();
+        let batch = result?;
+        self.evidence.metrics.add(Counter::GroupsDecoded, 1);
+        Ok(batch)
     }
 }

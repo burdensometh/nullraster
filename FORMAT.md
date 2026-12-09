@@ -35,3 +35,15 @@ The index payload has a u32 entry count then 32 bytes per entry. An entry consis
 Text lines are tab-separated and newline-terminated. A cell is `-` for absent, `~` for null, or a canonical signed decimal integer. `NRINPUT` is followed by version and schema count on the same line. Schema lines are `C  id  name`. A group starts with `G  start  row_count` and may have `id=factor` fields. Rows are `D  absolute_row  cells...`. `NRSPARSE` uses the same schema, then `G  start  end  stored_columns`, a `C  id  factor  segment_count` record per stored column, and `S  start  end  cell` records for explicit null or numeric ranges. Unspecified sparse positions are absent.
 
 Exchange headers start with `NREX  1  archive_version` plus `*` or the requested start and end. A `C  count` line precedes exactly that many `P  id  name` lines in output slot order. Each data batch starts with `B  row_start  row_end  file_offset  file_end  payload_crc`, followed by the corresponding `D` records. A gap uses `G` and the same extent fields, then a fault code and original fault offset. An `E  events  rows  lost  digest` footer closes the exchange. The digest is FNV-1a with its 64-bit offset basis. It covers archive version, projection and effective window, then the canonical binary representations of the extents, states, numeric values and gap categories and positions. It supports internal consistency checking.
+
+## Batch request lists
+
+The `nullraster batch --spec FILE` request list is tab-separated and newline-terminated. Lines beginning with `#` and blank lines are ignored. The first record is exactly `NRBATCH\t1`. Every following request is one `R` record with four fields:
+
+| Field | Meaning |
+| --- | --- |
+| `TAG` | Unique 1–64 byte stem from `[A-Za-z0-9._-]`; the delivered exchange is published as `OUTDIR/TAG.nrx`. |
+| `WINDOW` | `*` for the whole archive, or canonical nonnegative `START:END` half-open rows. `START == END` is an empty window. |
+| `COLUMNS` | Comma-separated positive schema IDs in output slot order. IDs may repeat; an empty field is a zero-column projection. |
+
+Request order is the list order used for report alignment; the archive is still scanned in physical group order. Each output is an ordinary exchange described above with that request's own `NREX` manifest window and `C`/`P` projection. A request whose window intersects no group receives only the manifest and an `E  0  0  0  digest` footer. When a group fails recoverable decoding, each intersecting request receives a `G` record whose row extent is the intersection of the group span with that request window and whose origin and fault offset are the group's original physical values. The compact inline form used by repeated `--request` flags is `TAG|WINDOW` (all schema columns) or `TAG|WINDOW|COLUMNS` (an empty trailing column list means zero columns).

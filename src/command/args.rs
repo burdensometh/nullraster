@@ -27,6 +27,16 @@ pub enum Command {
         chunk: usize,
         evidence: bool,
     },
+    Batch {
+        input: PathBuf,
+        spec: Option<PathBuf>,
+        requests: Vec<String>,
+        outdir: PathBuf,
+        mode: IndexMode,
+        damage: Damage,
+        limits: Limits,
+        evidence: bool,
+    },
     Inspect {
         input: PathBuf,
         options: Options,
@@ -53,6 +63,7 @@ pub enum Command {
 enum Kind {
     Pack,
     Export,
+    Batch,
     Inspect,
     Audit,
     Verify,
@@ -64,6 +75,7 @@ impl Kind {
         match value {
             "pack" => Ok(Self::Pack),
             "export" => Ok(Self::Export),
+            "batch" | "batch-query" | "batch-export" => Ok(Self::Batch),
             "inspect" => Ok(Self::Inspect),
             "audit-archive" => Ok(Self::Audit),
             "verify" => Ok(Self::Verify),
@@ -75,7 +87,7 @@ impl Kind {
     fn positionals(self) -> usize {
         match self {
             Self::Pack | Self::Export | Self::Repair => 2,
-            Self::Inspect | Self::Audit | Self::Verify => 1,
+            Self::Batch | Self::Inspect | Self::Audit | Self::Verify => 1,
         }
     }
 
@@ -84,9 +96,12 @@ impl Kind {
             "--max-frame" | "--max-rows" | "--max-cells" | "--max-columns" | "--max-groups"
             | "--max-line" | "--max-work" | "--max-working" => true,
             "--no-index" | "--exchange" | "--sparse" => self == Self::Pack,
-            "--stream" | "--seek" | "--chunk" | "--columns" | "--damage" => self == Self::Export,
-            "--range" | "--index" => matches!(self, Self::Inspect | Self::Export | Self::Audit),
-            "--evidence" => matches!(self, Self::Export | Self::Repair),
+            "--stream" | "--seek" | "--chunk" | "--columns" => self == Self::Export,
+            "--damage" => matches!(self, Self::Export | Self::Batch),
+            "--spec" | "--outdir" | "--request" => self == Self::Batch,
+            "--range" => matches!(self, Self::Inspect | Self::Export | Self::Audit),
+            "--index" => matches!(self, Self::Inspect | Self::Export | Self::Audit | Self::Batch),
+            "--evidence" => matches!(self, Self::Export | Self::Repair | Self::Batch),
             _ => false,
         }
     }
@@ -102,6 +117,9 @@ struct Flags {
     sparse: bool,
     evidence: bool,
     chunk: usize,
+    spec: Option<PathBuf>,
+    outdir: Option<PathBuf>,
+    requests: Vec<String>,
 }
 
 impl Default for Flags {
@@ -116,12 +134,20 @@ impl Default for Flags {
             sparse: false,
             evidence: false,
             chunk: 32 * 1024,
+            spec: None,
+            outdir: None,
+            requests: Vec::new(),
         }
     }
 }
 
 impl Flags {
     fn apply(&mut self, flag: &str, arguments: &mut impl Iterator<Item = OsString>) -> Result<()> {
+        // --request is repeatable; every occurrence adds one inline request.
+        if flag == "--request" {
+            self.requests.push(read_flag(arguments, flag)?);
+            return Ok(());
+        }
         if !self.seen.insert(flag.to_owned()) {
             return Err(problem(format!("duplicate argument {flag}")));
         }
@@ -129,6 +155,8 @@ impl Flags {
             "--no-index" => self.indexed = false,
             "--exchange" => self.exchange = true,
             "--sparse" => self.sparse = true,
+            "--spec" => self.spec = Some(PathBuf::from(read_flag(arguments, flag)?)),
+            "--outdir" => self.outdir = Some(PathBuf::from(read_flag(arguments, flag)?)),
             "--stream" | "--seek" => {
                 if self.stream.replace(flag == "--stream").is_some() {
                     return Err(problem("choose a single archive access mode"));
@@ -225,6 +253,33 @@ impl Flags {
                     mode: self.mode,
                     stream,
                     chunk: self.chunk,
+                    evidence: self.evidence,
+                })
+            }
+            Kind::Batch => {
+                let outdir = self.outdir.clone()
+                    .ok_or_else(|| problem("batch requires --outdir DIR"))?;
+                if self.spec.is_none() && self.requests.is_empty() {
+                    return Err(problem("batch requires --spec FILE or at least one --request"));
+                }
+                if input == PathBuf::from("-") {
+                    return Err(problem("batch requires a seekable file input"));
+                }
+                // The batch contract reports recoverable group damage per
+                // request intersection unless the operator explicitly stops.
+                let damage = if self.seen.contains("--damage") {
+                    self.options.damage
+                } else {
+                    Damage::Report
+                };
+                Ok(Command::Batch {
+                    input,
+                    spec: self.spec.clone(),
+                    requests: self.requests.clone(),
+                    outdir,
+                    mode: self.mode,
+                    damage,
+                    limits,
                     evidence: self.evidence,
                 })
             }

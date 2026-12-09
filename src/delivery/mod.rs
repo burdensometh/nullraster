@@ -16,3 +16,8 @@ pub use sparse::{pack_sparse, SparseTableReader};
 pub use text::{format_cell, parse_cell};
 mod evidence;
 pub use evidence::{write_evidence, write_inventory, write_summary};
+
+/// Per-request batch deliveries build on the exchange writer/audit here; the
+/// shared scan engine lives in [`crate::batch`] and is re-exported for
+/// convenience.
+pub use crate::batch;

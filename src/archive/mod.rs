@@ -13,6 +13,13 @@ pub use seek::{IndexMode, SeekReader};
 pub use stream::StreamReader;
 pub use writer::ArchiveWriter;
 
+/// Batch fan-out queries are implemented in [`crate::batch`]; this re-export
+/// keeps the archive module a convenient entry point for batch readers.
+pub use crate::batch;
+
+pub(crate) use core::ReaderCore;
+pub(crate) use seek::{footer_at, frame_at, header_at, load_index, read_at, rebuild};
+
 use crate::rows::{Origin, Query};
 use crate::meter::Limits;
 use crate::wire::FrameHeader;
@@ -31,7 +38,7 @@ pub struct Options {
     pub damage: Damage,
 }
 
-fn frame_origin(header: FrameHeader) -> Origin {
+pub(crate) fn frame_origin(header: FrameHeader) -> Origin {
     Origin {
         offset: header.offset,
         end: header.end,

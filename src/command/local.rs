@@ -61,3 +61,51 @@ pub fn atomic_file<T>(
     std::fs::hard_link(&temporary.path, destination).map_err(|error| Fault::io(error, 0))?;
     Ok(value)
 }
+
+/// A batch output staged as a uniquely named adjacent file. The caller owns the
+/// open [`File`] (usually wrapped in a [`BufWriter`]); after the batch transfer
+/// finishes and the writer is synced, [`StagedOutput::publish`] links the stage
+/// to the final destination. Dropping an unpublished stage removes the temp
+/// file, so a failed batch never leaves published partial deliveries.
+pub struct StagedOutput {
+    temp: PathBuf,
+    destination: PathBuf,
+    published: bool,
+}
+
+impl StagedOutput {
+    pub fn create(parent: &Path, destination: PathBuf) -> Result<(Self, File)> {
+        for _ in 0..32 {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            let suffix = format!(".nullraster-batch-{}-{serial}.part", std::process::id());
+            let path = parent.join(suffix);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    return Ok((
+                        Self { temp: path, destination, published: false },
+                        file,
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(Fault::io(error, 0)),
+            }
+        }
+        Err(Fault::new(Code::Io, 0, "could not create adjacent batch staging file"))
+    }
+
+    pub fn publish(mut self) -> Result<()> {
+        std::fs::hard_link(&self.temp, &self.destination)
+            .map_err(|error| Fault::io(error, 0))?;
+        let _ = std::fs::remove_file(&self.temp);
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedOutput {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}

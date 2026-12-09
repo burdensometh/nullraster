@@ -1,5 +1,5 @@
 use crate::meter::Limits;
-use crate::rows::{Cell, Origin, RowSpan};
+use crate::rows::{Cell, Event, Origin, RowSpan};
 use crate::wire::{Code, Fault, Result};
 
 use super::exchange::Manifest;
@@ -204,6 +204,30 @@ impl DeliveryAudit {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Replay one already-shaped delivery event through the same audit and
+    /// digest rules as [`ExchangeWriter`](super::ExchangeWriter). The batch
+    /// collector uses this to produce the exact footer summary of each
+    /// independent request delivery without emitting text.
+    pub fn accept_event(&mut self, event: &Event, at: u64) -> Result<()> {
+        match event {
+            Event::Data(batch) => {
+                if self.manifest.ids().ne(batch.columns().iter().copied()) {
+                    return Err(Fault::new(
+                        Code::Export,
+                        at,
+                        "batch projection differs from manifest",
+                    ));
+                }
+                self.begin_rows(batch.span(), batch.origin(), at)?;
+                for (number, cells) in batch.rows() {
+                    self.row(number, cells, at)?;
+                }
+                Ok(())
+            }
+            Event::Gap(gap) => self.gap(gap.span, gap.origin, &gap.fault, at),
+        }
     }
 }
 

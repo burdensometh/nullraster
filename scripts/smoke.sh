@@ -15,6 +15,20 @@ cmp "$tmp/rows.tsv" "$tmp/expected.tsv"
 "$tool" verify "$tmp/seek.tsv" >"$tmp/verify.tsv"
 awk -F '\t' '$1 == "rows" && $2 == 4 {found=1} END {exit !found}' "$tmp/verify.tsv"
 
+# Batch: one shared read/decode, shuffled requests, per-request windows and
+# column order (with repeats), and verifiable empty windows.
+printf 'NRBATCH\t1\nR\tb1\t11:22\t7,2,7\nR\tb2\t*\t7\nR\tb3\t20:23\t2,7,2\nR\tb4\t100:200\t7,2\nR\tb5\t12:12\t7\n' >"$tmp/batch-requests.tsv"
+mkdir -p "$tmp/batch-out"
+"$tool" batch --spec "$tmp/batch-requests.tsv" --outdir "$tmp/batch-out" --evidence "$tmp/telemetry.nr" 2>"$tmp/batch.log"
+cmp "$tmp/batch-out/b1.nrx" "$tmp/seek.tsv"
+for tag in b1 b2 b3 b4 b5; do
+    "$tool" verify "$tmp/batch-out/$tag.nrx" >/dev/null
+done
+awk -F '\t' '$1 == "E" && $2 == 0 && $3 == 0 && $4 == 0 {found=1} END {exit !found}' "$tmp/batch-out/b4.nrx"
+awk -F '\t' '$1 == "E" && $2 == 0 && $3 == 0 && $4 == 0 {found=1} END {exit !found}' "$tmp/batch-out/b5.nrx"
+grep -q '^groups_decoded	2$' "$tmp/batch.log"
+grep -q '^batch_request	0	b1	2	0	2	4	12	0	2	' "$tmp/batch.log"
+
 "$tool" pack --sparse samples/sparse.tsv "$tmp/sparse.nr"
 "$tool" export "$tmp/sparse.nr" "$tmp/sparse.tsv"
 "$tool" export "$tmp/telemetry.nr" "$tmp/dense.tsv"
@@ -48,4 +62,4 @@ test ! -e "$tmp/over-limit.tsv"
 grep '9223372036854775807' "$tmp/legacy-audit.tsv" >/dev/null
 grep -- '-9223372036854775808' "$tmp/legacy-audit.tsv" >/dev/null
 
-echo "NullRaster archive, range, recovery, limits, and legacy checks passed"
+echo "NullRaster archive, range, recovery, limits, batch fan-out, and legacy checks passed"

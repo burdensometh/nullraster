@@ -1,0 +1,12 @@
+# Example NullRaster batch request list for `nullraster batch --spec`.
+# Tab-separated; blank lines and lines starting with '#' are ignored.
+# R	TAG	WINDOW	COLUMNS
+# WINDOW is '*' or START:END (half-open, may be empty). COLUMNS is a
+# comma-separated ordered list of schema IDs; repeats are delivered as
+# equal repeated slots and an empty field selects zero columns.
+NRBATCH	1
+R	windowed-repeat	11:22	7,2,7
+R	full-signal	*	7
+R	late-mixed	20:23	2,7,2
+R	far-empty	100:200	7,2
+R	zero-length	12:12	7
