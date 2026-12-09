@@ -15,6 +15,27 @@ cmp "$tmp/rows.tsv" "$tmp/expected.tsv"
 "$tool" verify "$tmp/seek.tsv" >"$tmp/verify.tsv"
 awk -F '\t' '$1 == "rows" && $2 == 4 {found=1} END {exit !found}' "$tmp/verify.tsv"
 
+"$tool" export --seek --columns 7=raw,2,7=copy --range 11:22 "$tmp/telemetry.nr" "$tmp/aliased.tsv"
+"$tool" export --stream --columns 7=raw,2,7=copy --range 11:22 "$tmp/telemetry.nr" "$tmp/aliased-stream.tsv"
+cmp "$tmp/aliased.tsv" "$tmp/aliased-stream.tsv"
+awk -F '\t' '$1 == "P"' "$tmp/aliased.tsv" >"$tmp/positions.tsv"
+printf 'P\t7\traw\nP\t2\tbaseline\nP\t7\tcopy\n' >"$tmp/expected-positions.tsv"
+cmp "$tmp/positions.tsv" "$tmp/expected-positions.tsv"
+"$tool" verify "$tmp/aliased.tsv" >"$tmp/aliased-verify.tsv"
+"$tool" pack --exchange "$tmp/aliased.tsv" "$tmp/aliased.nr"
+"$tool" export "$tmp/aliased.nr" "$tmp/roundtrip.tsv"
+awk -F '\t' '$1 == "P"' "$tmp/roundtrip.tsv" >"$tmp/restored-positions.tsv"
+printf 'P\t7\traw\nP\t2\tbaseline\n' >"$tmp/expected-restored.tsv"
+cmp "$tmp/restored-positions.tsv" "$tmp/expected-restored.tsv"
+awk -F '\t' '$1 == "D"' "$tmp/roundtrip.tsv" >"$tmp/roundtrip-rows.tsv"
+printf 'D\t11\t~\t-\nD\t12\t100002\t0\nD\t20\t-\t4\nD\t21\t-5\t~\n' >"$tmp/expected-roundtrip.tsv"
+cmp "$tmp/roundtrip-rows.tsv" "$tmp/expected-roundtrip.tsv"
+if "$tool" export --columns 7=same,2=same "$tmp/telemetry.nr" "$tmp/conflicting.tsv" 2>"$tmp/conflicting.log"; then
+    echo "a position name bound to two columns was accepted" >&2
+    exit 1
+fi
+test ! -e "$tmp/conflicting.tsv"
+
 "$tool" pack --sparse samples/sparse.tsv "$tmp/sparse.nr"
 "$tool" export "$tmp/sparse.nr" "$tmp/sparse.tsv"
 "$tool" export "$tmp/telemetry.nr" "$tmp/dense.tsv"
@@ -48,4 +69,4 @@ test ! -e "$tmp/over-limit.tsv"
 grep '9223372036854775807' "$tmp/legacy-audit.tsv" >/dev/null
 grep -- '-9223372036854775808' "$tmp/legacy-audit.tsv" >/dev/null
 
-echo "NullRaster archive, range, recovery, limits, and legacy checks passed"
+echo "NullRaster archive, range, recovery, limits, aliases, and legacy checks passed"

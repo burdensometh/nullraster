@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use nullraster::archive::{reindex, Damage, IndexMode, Options, SeekReader, StreamReader};
-use nullraster::delivery::{export_seek, export_stream, pack_sparse, pack_table, ExchangeReader};
+use nullraster::delivery::{export_seek, export_stream, pack_exchange, pack_sparse, pack_table, ExchangeReader};
 use nullraster::meter::{Coverage, Limits};
 use nullraster::rows::{Cell, Event, Query, RowSpan, GROUP_PREFIX};
 use nullraster::wire::{crc32, Code, Fault, FRAME_HEADER, TRAILER_LEN};
@@ -206,4 +206,134 @@ fn an_untrusted_frame_header_stops_even_with_damage_reporting() {
         let fault = fault.unwrap();
         assert_eq!((fault.code, fault.offset), (Code::Header, (offset + 12) as u64));
     }
+}
+
+const LEGACY_EXCHANGE: &str = "NREX\t1\t2\t11\t22\n\
+C\t3\n\
+P\t7\tsignal\n\
+P\t2\tbaseline\n\
+P\t7\tsignal\n\
+B\t11\t13\t57\t142\t2149225118\n\
+D\t11\t~\t-\t~\n\
+D\t12\t100002\t0\t100002\n\
+B\t20\t22\t142\t224\t1850337292\n\
+D\t20\t-\t4\t-\n\
+D\t21\t-5\t~\t-5\n\
+E\t2\t4\t0\t17326575533690929150\n";
+
+fn aliased_options() -> Options {
+    Options {
+        query: Query { range: Some(RowSpan::new(11, 22).unwrap()), columns: Some(vec![7, 2, 7]) },
+        aliases: Some(vec![Some("raw".to_owned()), None, Some("copy".to_owned())]),
+        ..Options::default()
+    }
+}
+
+#[test]
+fn aliased_positions_keep_names_and_source_ids_on_both_export_paths() {
+    let bytes = source(true);
+    let mut sought = Vec::new();
+    export_seek(Cursor::new(&bytes), &mut sought, aliased_options(), IndexMode::Required).unwrap();
+    let mut streamed = Vec::new();
+    export_stream(Cursor::new(&bytes), &mut streamed, aliased_options(), 1).unwrap();
+    assert_eq!(sought, streamed);
+    let text = String::from_utf8(sought).unwrap();
+    let positions: Vec<_> = text.lines().filter(|line| line.starts_with("P\t")).collect();
+    assert_eq!(positions, ["P\t7\traw", "P\t2\tbaseline", "P\t7\tcopy"]);
+    assert!(text.contains("D\t12\t100002\t0\t100002\n"));
+    let summary = ExchangeReader::new(Cursor::new(&text), Limits::default()).unwrap().finish().unwrap();
+    assert_eq!(summary.rows, 4);
+}
+
+#[test]
+fn reimport_restores_a_duplicated_source_column_only_once() {
+    let bytes = source(true);
+    let mut exchange = Vec::new();
+    export_seek(Cursor::new(&bytes), &mut exchange, aliased_options(), IndexMode::Required).unwrap();
+    let packed = pack_exchange(Cursor::new(&exchange), Vec::new(), Limits::default(), true).unwrap();
+    let mut reader = SeekReader::open(Cursor::new(&packed), Options::default(), IndexMode::Required).unwrap();
+    let schema: Vec<_> = reader.schema().columns().iter()
+        .map(|column| (column.id, column.name.clone()))
+        .collect();
+    assert_eq!(schema, [(7, "raw".to_owned()), (2, "baseline".to_owned())]);
+    let mut rows = Vec::new();
+    while let Some(event) = reader.next_event().unwrap() {
+        let Event::Data(batch) = event else { panic!("expected data") };
+        assert_eq!(batch.columns(), &[7, 2]);
+        for (number, cells) in batch.rows() {
+            rows.push((number, cells.to_vec()));
+        }
+    }
+    assert_eq!(rows, [
+        (11, vec![Cell::Null, Cell::Absent]),
+        (12, vec![Cell::Value(100002), Cell::Value(0)]),
+        (20, vec![Cell::Absent, Cell::Value(4)]),
+        (21, vec![Cell::Value(-5), Cell::Null]),
+    ]);
+}
+
+#[test]
+fn a_position_name_cannot_select_different_source_columns() {
+    let bytes = source(true);
+    let options = Options {
+        query: Query { columns: Some(vec![7, 2]), ..Query::default() },
+        aliases: Some(vec![Some("shared".to_owned()), Some("shared".to_owned())]),
+        ..Options::default()
+    };
+    let mut output = Vec::new();
+    let fault = export_seek(Cursor::new(&bytes), &mut output, options, IndexMode::Required).unwrap_err();
+    assert_eq!(fault.code, Code::Export);
+
+    let renamed = LEGACY_EXCHANGE.replace("P\t2\tbaseline", "P\t2\tsignal");
+    let fault = ExchangeReader::new(Cursor::new(renamed.into_bytes()), Limits::default()).err().unwrap();
+    assert_eq!(fault.code, Code::Export);
+}
+
+#[test]
+fn duplicate_positions_must_agree_on_every_row() {
+    let edited = LEGACY_EXCHANGE.replace("D\t12\t100002\t0\t100002", "D\t12\t100002\t0\t100003");
+    let fault = ExchangeReader::new(Cursor::new(edited.into_bytes()), Limits::default())
+        .unwrap()
+        .finish()
+        .unwrap_err();
+    assert_eq!(fault.code, Code::Export);
+}
+
+#[test]
+fn aliases_must_match_the_projection_and_name_rules() {
+    let bytes = source(true);
+    let mismatched = Options {
+        query: Query { columns: Some(vec![7, 2]), ..Query::default() },
+        aliases: Some(vec![Some("only".to_owned())]),
+        ..Options::default()
+    };
+    let mut output = Vec::new();
+    let fault = export_seek(Cursor::new(&bytes), &mut output, mismatched, IndexMode::Required).unwrap_err();
+    assert_eq!(fault.code, Code::Column);
+
+    let invalid = Options {
+        query: Query { columns: Some(vec![7]), ..Query::default() },
+        aliases: Some(vec![Some("not a name".to_owned())]),
+        ..Options::default()
+    };
+    let mut output = Vec::new();
+    let fault = export_seek(Cursor::new(&bytes), &mut output, invalid, IndexMode::Required).unwrap_err();
+    assert_eq!(fault.code, Code::Export);
+}
+
+#[test]
+fn exchanges_written_before_position_aliases_remain_readable() {
+    let summary = ExchangeReader::new(Cursor::new(LEGACY_EXCHANGE.as_bytes()), Limits::default())
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!((summary.events, summary.rows, summary.lost), (2, 4, 0));
+    let packed = pack_exchange(Cursor::new(LEGACY_EXCHANGE.as_bytes()), Vec::new(), Limits::default(), true).unwrap();
+    let mut reader = SeekReader::open(Cursor::new(&packed), Options::default(), IndexMode::Required).unwrap();
+    let schema: Vec<_> = reader.schema().columns().iter()
+        .map(|column| (column.id, column.name.as_str()))
+        .collect();
+    assert_eq!(schema, [(7, "signal"), (2, "baseline")]);
+    let Event::Data(batch) = reader.next_event().unwrap().unwrap() else { panic!("expected data") };
+    assert_eq!(batch.row(12), Some([Cell::Value(100002), Cell::Value(0)].as_slice()));
 }

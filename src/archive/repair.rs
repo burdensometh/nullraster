@@ -17,6 +17,7 @@ pub fn reindex<R: Read + Seek, W: Write>(source: R, mut target: W, limits: Limit
             columns: Some(Vec::new()),
         },
         damage: Damage::Stop,
+        aliases: None,
     };
     let mut reader = SeekReader::open(source, options.clone(), IndexMode::Recover)?;
     while reader.next_event()?.is_some() {}

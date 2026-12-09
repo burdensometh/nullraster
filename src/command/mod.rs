@@ -20,7 +20,7 @@ const HELP: &str = r#"NullRaster archive and exchange interface
 
 pack [--no-index] [--exchange | --sparse] INPUT OUTPUT
 export [--stream | --seek] [--index required|recover|rebuild] [--chunk N]
-       [--range START:END] [--columns ID,ID,...] [--damage report|stop]
+       [--range START:END] [--columns ID[=NAME],...] [--damage report|stop]
        [--evidence] INPUT OUTPUT
 inspect [--index required|recover|rebuild] [--range START:END] INPUT
 audit-archive [--index required|recover|rebuild] [--range START:END] INPUT

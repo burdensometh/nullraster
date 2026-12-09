@@ -29,6 +29,7 @@ pub struct Options {
     pub limits: Limits,
     pub query: Query,
     pub damage: Damage,
+    pub aliases: Option<Vec<Option<String>>>,
 }
 
 fn frame_origin(header: FrameHeader) -> Origin {

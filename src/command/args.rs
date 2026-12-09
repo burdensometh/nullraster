@@ -146,7 +146,9 @@ impl Flags {
             }
             "--columns" => {
                 let value = read_flag(arguments, flag)?;
-                self.options.query.columns = Some(read_columns(&value, self.options.limits.columns)?);
+                let (ids, aliases) = read_columns(&value, self.options.limits.columns)?;
+                self.options.query.columns = Some(ids);
+                self.options.aliases = aliases;
             }
             "--index" => {
                 self.mode = match read_flag(arguments, flag)?.as_str() {
@@ -292,9 +294,9 @@ fn read_flag(arguments: &mut impl Iterator<Item = OsString>, flag: &str) -> Resu
     argument.into_string().map_err(|_| problem(format!("{flag} requires a Unicode value")))
 }
 
-fn read_columns(value: &str, limit: usize) -> Result<Vec<u16>> {
+fn read_columns(value: &str, limit: usize) -> Result<(Vec<u16>, Option<Vec<Option<String>>>)> {
     if value.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let mut columns = Vec::new();
     let count = value.split(',').count();
@@ -302,14 +304,27 @@ fn read_columns(value: &str, limit: usize) -> Result<Vec<u16>> {
         return Err(problem("too many projected columns"));
     }
     columns.try_reserve_exact(count).map_err(|_| problem("cannot reserve column selection"))?;
-    for field in value.split(',') {
-        let id = number(field, "--columns")?;
+    let mut aliases: Option<Vec<Option<String>>> = None;
+    for (position, field) in value.split(',').enumerate() {
+        let (id, alias) = match field.split_once('=') {
+            Some((id, name)) => (id, Some(name)),
+            None => (field, None),
+        };
+        let id = number(id, "--columns")?;
         if id == 0 {
             return Err(problem("column IDs start at 1"));
         }
         columns.push(id);
+        if let Some(name) = alias {
+            let valid = !name.is_empty() && name.len() <= 48
+                && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+            if !valid {
+                return Err(problem("column alias must use 1–48 ASCII identifier bytes"));
+            }
+            aliases.get_or_insert_with(|| vec![None; count])[position] = Some(name.to_owned());
+        }
     }
-    Ok(columns)
+    Ok((columns, aliases))
 }
 
 fn number<T: std::str::FromStr>(value: &str, flag: &str) -> Result<T> {

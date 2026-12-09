@@ -30,12 +30,28 @@ impl Manifest {
         requested: Option<RowSpan>,
         limits: &Limits,
     ) -> Result<Self> {
+        Self::with_aliases(schema, ids, None, requested, limits)
+    }
+
+    pub fn with_aliases(
+        schema: &Schema,
+        ids: &[u16],
+        aliases: Option<&[Option<String>]>,
+        requested: Option<RowSpan>,
+        limits: &Limits,
+    ) -> Result<Self> {
+        if aliases.is_some_and(|list| list.len() != ids.len()) {
+            return Err(Fault::new(Code::Column, 0, "alias count differs from projection width"));
+        }
         let mut columns = Vec::new();
         limits.reserve(Allocation::Columns, &mut columns, ids.len(), 0)?;
-        for &id in ids {
+        for (position, &id) in ids.iter().enumerate() {
             let column = schema.column(id)
                 .ok_or_else(|| Fault::new(Code::Column, 0, "projection contains unknown column"))?;
-            columns.push(ProjectedColumn { id, name: column.name.clone() });
+            let name = aliases
+                .and_then(|list| list[position].clone())
+                .unwrap_or_else(|| column.name.clone());
+            columns.push(ProjectedColumn { id, name });
         }
         let manifest = Self { version: schema.version, requested, columns };
         manifest.validate(limits)?;
@@ -44,7 +60,6 @@ impl Manifest {
 
     pub(super) fn validate(&self, limits: &Limits) -> Result<()> {
         limits.check(Allocation::Columns, self.columns.len(), 0)?;
-        let mut names_by_id = BTreeMap::new();
         let mut ids_by_name = BTreeMap::new();
         for column in &self.columns {
             let valid = column.id != 0 && !column.name.is_empty() && column.name.len() <= 48
@@ -52,11 +67,8 @@ impl Manifest {
             if !valid {
                 return Err(Fault::new(Code::Export, 0, "projection contains invalid ID or name"));
             }
-            let name = column.name.as_str();
-            let prior_name = names_by_id.insert(column.id, name);
-            let prior_id = ids_by_name.insert(name, column.id);
-            if prior_name.is_some_and(|prior| prior != name) || prior_id.is_some_and(|prior| prior != column.id) {
-                return Err(Fault::new(Code::Export, 0, "projection assigns conflicting IDs or names"));
+            if ids_by_name.insert(column.name.as_str(), column.id).is_some_and(|prior| prior != column.id) {
+                return Err(Fault::new(Code::Export, 0, "projection name selects different columns"));
             }
         }
         Ok(())

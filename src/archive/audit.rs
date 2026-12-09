@@ -104,6 +104,7 @@ impl AuditScope {
                 columns: Some(Vec::new()),
             },
             damage: Damage::Report,
+            aliases: None,
         }
     }
 }
