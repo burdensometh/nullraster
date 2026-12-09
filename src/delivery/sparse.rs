@@ -160,7 +160,7 @@ pub fn pack_sparse<R: BufRead, W: Write>(source: R, target: W, limits: Limits, i
     let mut reader = SparseTableReader::new(source, limits.clone())?;
     let mut writer = ArchiveWriter::new(target, reader.schema().clone(), limits)?;
     while let Some(group) = reader.next_group()? {
-        writer.append_sparse(&group)?;
+        writer.append_sparse_bounded(&group)?;
     }
     writer.finish(indexed)
 }

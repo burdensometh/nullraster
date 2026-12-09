@@ -48,4 +48,52 @@ test ! -e "$tmp/over-limit.tsv"
 grep '9223372036854775807' "$tmp/legacy-audit.tsv" >/dev/null
 grep -- '-9223372036854775808' "$tmp/legacy-audit.tsv" >/dev/null
 
+# Alternating values and nulls must trigger automatic frame grouping: every
+# group payload stays within --max-frame, and absolute rows and tri-state cells
+# survive stream reading with the same receiver cap.
+cat >"$tmp/alt-split.tsv" <<'EOF'
+NRINPUT	2	1
+C	1	signal
+G	0	12
+D	0	100000
+D	1	~
+D	2	100001
+D	3	~
+D	4	100002
+D	5	~
+D	6	100003
+D	7	~
+D	8	100004
+D	9	~
+D	10	100005
+D	11	~
+EOF
+"$tool" pack --max-frame 64 --no-index "$tmp/alt-split.tsv" "$tmp/alt-split.nr"
+"$tool" inspect --index recover --max-frame 64 "$tmp/alt-split.nr" >"$tmp/alt-inventory.tsv" 2>/dev/null
+awk -F '\t' '$1 == "group" {next} $1 ~ /^[0-9]+$/ {payload=$5-$4-16; if (payload > 64) {print "group payload " payload " exceeds 64" > "/dev/stderr"; exit 1}; groups++} END {if (groups < 2) {print "expected automatic split groups" > "/dev/stderr"; exit 1}}' "$tmp/alt-inventory.tsv"
+"$tool" export --stream --chunk 1 --max-frame 64 "$tmp/alt-split.nr" "$tmp/alt-split-exchange.tsv"
+awk -F '\t' '$1 == "D" {print}' "$tmp/alt-split-exchange.tsv" >"$tmp/alt-rows.tsv"
+printf 'D\t0\t100000\nD\t1\t~\nD\t2\t100001\nD\t3\t~\nD\t4\t100002\nD\t5\t~\nD\t6\t100003\nD\t7\t~\nD\t8\t100004\nD\t9\t~\nD\t10\t100005\nD\t11\t~\n' >"$tmp/alt-expected.tsv"
+cmp "$tmp/alt-rows.tsv" "$tmp/alt-expected.tsv"
+
+# When even one row cannot fit, the error names the absolute row and the
+# failed pack must not leave a published archive behind.
+cat >"$tmp/row-too-big.tsv" <<'EOF'
+NRINPUT	2	1
+C	1	s
+G	10	4
+D	10	~
+D	11	~
+D	12	0
+D	13	~
+EOF
+if "$tool" pack --max-frame 38 "$tmp/row-too-big.tsv" "$tmp/row-too-big.nr" 2>"$tmp/row-too-big.log"; then
+    echo "single-row overflow pack unexpectedly succeeded" >&2
+    exit 1
+fi
+grep '^limit@12 ' "$tmp/row-too-big.log" >/dev/null
+grep 'absolute row 12' "$tmp/row-too-big.log" >/dev/null
+test ! -e "$tmp/row-too-big.nr"
+echo "Frame-bounded grouping and absolute-row overflow checks passed"
+
 echo "NullRaster archive, range, recovery, limits, and legacy checks passed"

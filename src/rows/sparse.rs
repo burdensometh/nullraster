@@ -61,6 +61,37 @@ impl SparseGroup {
         self.span
     }
 
+    /// Return an independent group covering exactly the half-open row range
+    /// `range` (which must lie inside this group). Explicit segments are cut
+    /// at the range edges; segments with no overlap are dropped. The resulting
+    /// group encodes its own state runs and delta state, so a split boundary
+    /// never joins chains between chunks.
+    pub fn clipped(
+        &self,
+        range: RowSpan,
+        schema: &Schema,
+        limits: &Limits,
+    ) -> Result<SparseGroup> {
+        if self.span.local(range).is_none() {
+            return Err(Fault::new(Code::Interval, range.start(), "clip range leaves sparse group"));
+        }
+        let mut clipped = SparseGroup::new(range, limits)?;
+        for (&id, column) in &self.columns {
+            let mut segments = Vec::new();
+            for segment in &column.segments {
+                let start = segment.start.max(range.start());
+                let end = segment.end.min(range.end());
+                if start < end {
+                    segments.push(Segment::new(RowSpan::new(start, end)?, segment.cell));
+                }
+            }
+            if !segments.is_empty() {
+                clipped.insert_column(id, column.scale, segments, schema, limits)?;
+            }
+        }
+        Ok(clipped)
+    }
+
     pub fn column_count(&self) -> usize {
         self.columns.len()
     }

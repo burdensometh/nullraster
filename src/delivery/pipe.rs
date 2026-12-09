@@ -104,7 +104,7 @@ pub fn pack_table<R: BufRead, W: Write>(
     let mut table = TableReader::new(input, limits.clone())?;
     let mut writer = ArchiveWriter::new(output, table.schema().clone(), limits)?;
     while let Some(group) = table.next_group()? {
-        writer.append_scaled(
+        writer.append_bounded_scaled(
             group.span.start(),
             group.span.count() as u32,
             &group.cells,
@@ -134,7 +134,7 @@ pub fn pack_exchange<R: BufRead, W: Write>(
                 let count = u32::try_from(batch.span().count()).map_err(|_| {
                     Fault::new(Code::Limit, batch.origin().offset, "batch cannot fit in a group")
                 })?;
-                writer.append(batch.span().start(), count, batch.cells())?;
+                writer.append_bounded(batch.span().start(), count, batch.cells())?;
             }
             Event::Gap(gap) => {
                 return Err(Fault::new(

@@ -13,7 +13,7 @@ Integer fields use little-endian byte order. Offsets and row coordinates are zer
 
 Schema payloads contain a version byte, a reserved zero, a u16 column count and a list of columns. A column contains a u16 ID, a u8 name length and that many identifier bytes. IDs are positive and unique. Names are unique ASCII identifiers of 1–48 bytes, allowing letters, digits, underscore, dash and period. Schema order controls the default projection.
 
-A group prefix contains a u64 row start, u32 positive row count, u16 count of stored columns, u16 reserved zero, and a CRC covering the preceding 16 prefix bytes. Groups are ordered and cannot overlap. An omitted column is absent throughout that group. Each stored column begins with the following fields, followed immediately by its state section and value section.
+A group prefix contains a u64 row start, u32 positive row count, u16 count of stored columns, u16 reserved zero, and a CRC covering the preceding 16 prefix bytes. Groups are ordered and cannot overlap. A writer may subdivide one continuous acquisition record into several consecutive groups at arbitrary row boundaries so every frame payload stays within a receiver's limit; the subdivided groups tile the original absolute row interval and each group is self-contained. An omitted column is absent throughout that group. Each stored column begins with the following fields, followed immediately by its state section and value section.
 
 | Offset within column | Size | Field |
 | --- | --- | --- |
